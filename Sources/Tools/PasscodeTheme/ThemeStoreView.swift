@@ -6,28 +6,34 @@ struct ThemeStoreView: View {
     @State private var showAddSheet = false
 
     var body: some View {
-        Group {
-            if let repo = storeModel.selectedRepository {
-                RepoTagOverviewView(
-                    title: repo.name,
-                    themeStore: themeStore,
-                    storeModel: storeModel,
-                    backAction: { storeModel.backToRepositories() }
-                )
-            } else {
-                RepositoriesListView(storeModel: storeModel)
-            }
-        }
-        .navigationTitle(L("theme_store_title"))
-        .toolbar {
-            if storeModel.selectedRepository == nil {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showAddSheet = true } label: { Image(systemName: "plus") }
+        NavigationStack {
+            Group {
+                if let repo = storeModel.selectedRepository {
+                    RepoTagOverviewView(
+                        title: repo.name,
+                        themeStore: themeStore,
+                        storeModel: storeModel,
+                        backAction: { storeModel.backToRepositories() }
+                    )
+                } else {
+                    RepositoriesListView(storeModel: storeModel)
                 }
             }
-        }
-        .sheet(isPresented: $showAddSheet) {
-            AddRepoSheet(storeModel: storeModel)
+            .navigationTitle(L("theme_store_title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if storeModel.selectedRepository == nil {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button { showAddSheet = true } label: {
+                            Image(systemName: "plus")
+                                .font(.body.weight(.semibold))
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showAddSheet) {
+                AddRepoSheet(storeModel: storeModel)
+            }
         }
     }
 }
@@ -42,22 +48,22 @@ struct RepositoriesListView: View {
             if storeModel.isLoading && storeModel.repositories.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity)
-                    .padding(.top, 60)
+                    .padding(.top, 70)
             } else if storeModel.repositories.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 48))
+                    Image(systemName: "shippingbox")
+                        .font(.system(size: 44))
                         .foregroundStyle(.secondary)
                     Text(L("theme_store_empty"))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.top, 60)
+                .padding(.top, 70)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L("theme_store_repos"))
-                        .font(.subheadline.weight(.medium))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
 
@@ -99,7 +105,7 @@ struct RepoRow: View {
         } label: {
             HStack(spacing: 12) {
                 iconView
-                    .frame(width: 40, height: 40)
+                    .frame(width: 42, height: 42)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(repo.name)
@@ -128,7 +134,7 @@ struct RepoRow: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PlainButtonStyle())
+        .buttonStyle(.plain)
         .task { await fetchCount() }
     }
 
@@ -152,7 +158,7 @@ struct RepoRow: View {
         Image(systemName: "shippingbox.fill")
             .font(.system(size: 18))
             .foregroundColor(.secondary)
-            .frame(width: 40, height: 40)
+            .frame(width: 42, height: 42)
             .background(Color(.tertiarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
@@ -169,7 +175,7 @@ struct RepoRow: View {
     }
 }
 
-// MARK: - Trang tổng quan Repo (Card Repo + Mục Tag chia ngăn theo category)
+// MARK: - Trang tổng quan Repo (Push mượt sang Tag)
 
 struct RepoTagOverviewView: View {
     let title: String
@@ -190,11 +196,11 @@ struct RepoTagOverviewView: View {
             if storeModel.isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity)
-                    .padding(.top, 60)
+                    .padding(.top, 70)
             } else if let error = storeModel.errorMessage {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 48))
+                        .font(.system(size: 44))
                         .foregroundStyle(.red)
                     Text(error)
                         .foregroundColor(.secondary)
@@ -204,10 +210,12 @@ struct RepoTagOverviewView: View {
                             Task { await storeModel.fetchThemes(from: r) }
                         }
                     }
+                    .buttonStyle(.borderedProminent)
                 }
-                .padding(.top, 60)
+                .padding(.top, 70)
             } else {
                 VStack(alignment: .leading, spacing: 20) {
+                    // Card thông tin Repo
                     HStack(alignment: .top, spacing: 14) {
                         Group {
                             if let iconURL = storeModel.repoHeaderIconURL {
@@ -248,9 +256,10 @@ struct RepoTagOverviewView: View {
                     .background(Color(.secondarySystemGroupedBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
+                    // Danh sách Tag
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Tag")
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)
 
@@ -291,10 +300,14 @@ struct RepoTagOverviewView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button(action: backAction) {
-                    HStack(spacing: 4) { Image(systemName: "chevron.left"); Text(L("theme_store_title")) }
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text(L("theme_store_title"))
+                    }
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -307,16 +320,14 @@ struct RepoTagOverviewView: View {
                 }
             }
         }
-        .sheet(item: $activeTagSelection) { tagSel in
-            NavigationStack {
-                ThemesListView(
-                    title: tagSel.tagTitle,
-                    repoName: title,
-                    items: tagSel.items,
-                    themeStore: themeStore,
-                    storeModel: storeModel
-                )
-            }
+        .navigationDestination(item: $activeTagSelection) { tagSel in
+            ThemesListView(
+                title: tagSel.tagTitle,
+                repoName: title,
+                items: tagSel.items,
+                themeStore: themeStore,
+                storeModel: storeModel
+            )
         }
     }
 
@@ -334,9 +345,9 @@ struct RepoTagOverviewView: View {
                     Image(systemName: "shippingbox.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(.tint)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
                         .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
@@ -360,13 +371,13 @@ struct RepoTagOverviewView: View {
             .buttonStyle(.plain)
 
             if showDivider {
-                Divider().padding(.leading, 60)
+                Divider().padding(.leading, 62)
             }
         }
     }
 }
 
-// MARK: - Danh sách gói trong từng Tag
+// MARK: - Danh sách gói trong Tag (Push mượt sang trang chi tiết gói)
 
 struct ThemesListView: View {
     let title: String
@@ -375,7 +386,6 @@ struct ThemesListView: View {
     @ObservedObject var themeStore: PasscodeThemeStore
     @ObservedObject var storeModel: ThemeStoreModel
 
-    @Environment(\.dismiss) private var dismiss
     @State private var selectedPackage: RemoteTheme?
 
     var body: some View {
@@ -383,12 +393,12 @@ struct ThemesListView: View {
             if items.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 48))
+                        .font(.system(size: 44))
                         .foregroundStyle(.secondary)
                     Text(L("theme_store_no_themes"))
                         .foregroundColor(.secondary)
                 }
-                .padding(.top, 60)
+                .padding(.top, 70)
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, theme in
@@ -396,7 +406,7 @@ struct ThemesListView: View {
                             selectedPackage = theme
                         }
                         if index < items.count - 1 {
-                            Divider().padding(.leading, 70)
+                            Divider().padding(.leading, 72)
                         }
                     }
                 }
@@ -408,20 +418,13 @@ struct ThemesListView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button("Đóng") { dismiss() }
-            }
-        }
-        .sheet(item: $selectedPackage) { pkg in
-            NavigationStack {
-                RemotePackageDetailView(
-                    item: pkg,
-                    repoName: repoName,
-                    themeStore: themeStore,
-                    storeModel: storeModel
-                )
-            }
+        .navigationDestination(item: $selectedPackage) { pkg in
+            RemotePackageDetailView(
+                item: pkg,
+                repoName: repoName,
+                themeStore: themeStore,
+                storeModel: storeModel
+            )
         }
     }
 }
@@ -446,9 +449,9 @@ private struct ThemeListRow: View {
                             )
                     }
                 }
-                .frame(width: 44, height: 44)
+                .frame(width: 46, height: 46)
                 .background(Color(.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(theme.name)
@@ -483,7 +486,7 @@ private struct ThemeListRow: View {
     }
 }
 
-// MARK: - Trang chi tiết gói
+// MARK: - Trang chi tiết gói (Chuẩn card bo góc, không cảnh báo iOS)
 
 struct RemotePackageDetailView: View {
     let item: RemoteTheme
@@ -491,7 +494,6 @@ struct RemotePackageDetailView: View {
     @ObservedObject var themeStore: PasscodeThemeStore
     @ObservedObject var storeModel: ThemeStoreModel
 
-    @Environment(\.dismiss) private var dismiss
     @State private var isInstalling = false
     @State private var isInstalled = false
     @State private var showAlert = false
@@ -511,6 +513,7 @@ struct RemotePackageDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                // Card header gói + nút Cài đặt
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .top, spacing: 14) {
                         AsyncImage(url: item.iconURL) { phase in
@@ -568,27 +571,19 @@ struct RemotePackageDetailView: View {
                                 .font(.subheadline.weight(.semibold))
                         }
                         .frame(maxWidth: .infinity)
-                        .frame(height: 42)
-                        .background(alreadyDownloaded ? Color.green.opacity(0.25) : Color.accentColor.opacity(0.55))
+                        .frame(height: 44)
+                        .background(alreadyDownloaded ? Color.green.opacity(0.24) : Color.accentColor.opacity(0.6))
                         .foregroundStyle(alreadyDownloaded ? Color.green : Color.primary)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(isInstalling)
-
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("Gói này có thể không tương thích với phiên bản iOS của bạn.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                 }
                 .padding(16)
                 .background(Color(.secondarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
+                // Card Mô tả + Preview
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Mô tả")
                         .font(.headline)
@@ -654,11 +649,6 @@ struct RemotePackageDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Đóng") { dismiss() }
-            }
-        }
         .alert(alertTitle, isPresented: $showAlert) {
             Button(L("alert_ok"), role: .cancel) {}
         } message: {
