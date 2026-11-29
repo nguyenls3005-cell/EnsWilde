@@ -3,7 +3,7 @@ import UIKit
 
 // MARK: - Màu chủ đạo tuỳ biến
 
-fileprivate enum StoreAccent {
+enum StoreAccent {
     private static let storageKey = "EnsWilde.StoreAccentChoice"
 
     enum Preset: String, CaseIterable, Identifiable {
