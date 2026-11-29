@@ -14,6 +14,9 @@ struct RemoteTheme: Identifiable, Hashable {
     let itemID: Int?
     let category: String
     let name: String
+    let subtitle: String
+    let version: String
+    let detailTitle: String
     let caption: String
     let url: String
     let icon: String
@@ -23,16 +26,20 @@ struct RemoteTheme: Identifiable, Hashable {
     let targetFile: String
     let baseURL: String
 
-    var id: String { "\(category.lowercased())_\(url)_\(name)" }
-
-    var normalizedCategoryKey: String {
-        let trimmed = category.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "passcode" : trimmed.lowercased()
-    }
+    var id: String { "\(category.lowercased())_\(url)_\(name)_\(itemID ?? 0)" }
 
     var displayCategory: String {
         let trimmed = category.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "Passcode" : trimmed
+        return trimmed.isEmpty ? "Pass Theme" : trimmed
+    }
+
+    var normalizedCategoryKey: String {
+        displayCategory.lowercased()
+    }
+
+    var displayVersion: String {
+        let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? "1.0.0" : v
     }
 
     var isEnsPackage: Bool {
@@ -52,10 +59,10 @@ struct RemoteTheme: Identifiable, Hashable {
 
     var fullURL: URL? { resolveRelative(url) }
     var iconURL: URL? { resolveRelative(icon.isEmpty ? preview : icon) }
-    var previewURL: URL? { resolveRelative(preview) }
+    var previewURL: URL? { resolveRelative(preview.isEmpty ? icon : preview) }
 }
 
-struct RemoteCategorySection: Identifiable {
+struct RepoTagGroup: Identifiable, Hashable {
     let id: String
     let title: String
     let items: [RemoteTheme]
@@ -65,6 +72,8 @@ struct RemoteCategorySection: Identifiable {
 class ThemeStoreManager: ObservableObject {
     @Published var repositories: [ThemeRepository] = []
     @Published var remoteThemes: [RemoteTheme] = []
+    @Published var repoDescription: String = ""
+    @Published var repoHeaderIconURL: URL?
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var downloadingThemes: Set<String> = []
@@ -93,7 +102,7 @@ class ThemeStoreManager: ObservableObject {
         }
     }
 
-    var categorizedSections: [RemoteCategorySection] {
+    var tagGroups: [RepoTagGroup] {
         var orderKeys: [String] = []
         var titleMap: [String: String] = [:]
         var grouped: [String: [RemoteTheme]] = [:]
@@ -109,7 +118,7 @@ class ThemeStoreManager: ObservableObject {
 
         return orderKeys.compactMap { key in
             guard let list = grouped[key], !list.isEmpty else { return nil }
-            return RemoteCategorySection(id: key, title: titleMap[key] ?? key, items: list)
+            return RepoTagGroup(id: key, title: titleMap[key] ?? key, items: list)
         }
     }
 
@@ -285,11 +294,31 @@ class ThemeStoreManager: ObservableObject {
     }
 
     func fetchThemes(from repo: ThemeRepository) async {
-        isLoading = true; errorMessage = nil; remoteThemes = []; selectedRepository = repo
+        isLoading = true
+        errorMessage = nil
+        remoteThemes = []
+        repoDescription = ""
+        repoHeaderIconURL = repo.iconURL
+        selectedRepository = repo
+
         guard let url = repo.jsonURL else { isLoading = false; return }
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
             let baseURL = url.deletingLastPathComponent().absoluteString
+            if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                repoDescription = (dict["description"] as? String)
+                    ?? (dict["subtitle"] as? String)
+                    ?? (dict["caption"] as? String)
+                    ?? ""
+                if let iconStr = dict["icon"] as? String, !iconStr.isEmpty {
+                    if iconStr.hasPrefix("http") {
+                        repoHeaderIconURL = URL(string: iconStr)
+                    } else {
+                        let clean = baseURL.hasSuffix("/") ? baseURL : baseURL + "/"
+                        repoHeaderIconURL = URL(string: clean + iconStr)
+                    }
+                }
+            }
             remoteThemes = try parseThemes(from: data, baseURL: baseURL)
         } catch {
             errorMessage = "Failed to load themes: \(error.localizedDescription)"
@@ -300,6 +329,8 @@ class ThemeStoreManager: ObservableObject {
     func backToRepositories() {
         selectedRepository = nil
         remoteThemes = []
+        repoDescription = ""
+        repoHeaderIconURL = nil
         errorMessage = nil
     }
 
@@ -313,11 +344,19 @@ class ThemeStoreManager: ObservableObject {
         }
         return arr.compactMap { dict in
             let itemID = dict["id"] as? Int
-            let category = (dict["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Passcode"
+            let category = ((dict["category"] as? String) ?? (dict["tag"] as? String) ?? "Pass Theme")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let name = dict["name"] as? String ?? "Unknown"
-            let caption = (dict["caption"] as? String)
+            let subtitle = (dict["subtitle"] as? String)
                 ?? (dict["description"] as? String)
-                ?? (dict["summary"] as? String)
+                ?? ""
+            let version = (dict["version"] as? String) ?? "1.0.0"
+            let detailTitle = (dict["detailTitle"] as? String)
+                ?? (dict["descTitle"] as? String)
+                ?? (subtitle.isEmpty ? "Thông tin gói" : subtitle)
+            let caption = (dict["caption"] as? String)
+                ?? (dict["body"] as? String)
+                ?? (dict["notes"] as? String)
                 ?? ""
             let url = (dict["url"] as? String) ?? (dict["download"] as? String) ?? ""
             let icon = (dict["icon"] as? String) ?? ""
@@ -328,8 +367,11 @@ class ThemeStoreManager: ObservableObject {
             guard !url.isEmpty else { return nil }
             return RemoteTheme(
                 itemID: itemID,
-                category: category.isEmpty ? "Passcode" : category,
+                category: category.isEmpty ? "Pass Theme" : category,
                 name: name,
+                subtitle: subtitle,
+                version: version,
+                detailTitle: detailTitle,
                 caption: caption,
                 url: url,
                 icon: icon,
@@ -342,7 +384,6 @@ class ThemeStoreManager: ObservableObject {
         }
     }
 
-    // MARK: - Download + Import (Hỗ trợ cả Passcode Theme lẫn gói .ens)
     func downloadAndImportTheme(_ theme: RemoteTheme, themeStore: PasscodeThemeStore) async throws {
         guard let downloadURL = theme.fullURL else { throw ThemeStoreError.invalidURL }
         downloadingThemes.insert(theme.id)

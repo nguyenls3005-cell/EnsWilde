@@ -8,7 +8,7 @@ struct ThemeStoreView: View {
     var body: some View {
         Group {
             if let repo = storeManager.selectedRepository {
-                ThemesListView(
+                RepoTagOverviewView(
                     title: repo.name,
                     themeStore: themeStore,
                     storeManager: storeManager,
@@ -81,7 +81,7 @@ struct RepoRow: View {
                         .foregroundColor(.primary)
                         .font(.body)
                     if let c = themeCount {
-                        Text(String(format: L("theme_store_theme_count"), c)).font(.caption).foregroundColor(.secondary)
+                        Text("\(c) gói").font(.caption).foregroundColor(.secondary)
                     } else {
                         Text(L("theme_store_loading")).font(.caption).foregroundColor(.secondary)
                     }
@@ -123,25 +123,20 @@ struct RepoRow: View {
     }
 }
 
-// MARK: - Themes & Patches Grid (Tự động chia ngăn theo Category)
+// MARK: - Trang tổng quan Repo (Card Repo + Mục Tag)
 
-struct ThemesListView: View {
+struct RepoTagOverviewView: View {
     let title: String
     @ObservedObject var themeStore: PasscodeThemeStore
     @ObservedObject var storeManager: ThemeStoreManager
     let backAction: () -> Void
 
-    @State private var selectedCategoryFilter: String = "all"
-    @State private var selectedPackage: RemoteTheme?
+    @State private var activeTagSelection: ActiveTagSelection?
 
-    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-
-    private var sections: [RemoteCategorySection] {
-        let all = storeManager.categorizedSections
-        if selectedCategoryFilter == "all" {
-            return all
-        }
-        return all.filter { $0.id == selectedCategoryFilter }
+    private struct ActiveTagSelection: Identifiable, Hashable {
+        let id: String
+        let tagTitle: String
+        let items: [RemoteTheme]
     }
 
     var body: some View {
@@ -158,75 +153,115 @@ struct ThemesListView: View {
                         }
                     }
                 }.padding(.top, 60)
-            } else if storeManager.remoteThemes.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48)).foregroundStyle(.secondary)
-                    Text(L("theme_store_no_themes")).foregroundColor(.secondary)
-                }.padding(.top, 60)
             } else {
-                VStack(alignment: .leading, spacing: 16) {
-                    // Thanh chọn nhanh ngăn chia (All + từng category tự phát hiện từ JSON)
-                    if storeManager.categorizedSections.count > 1 {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                categoryFilterChip(id: "all", title: "Tất cả (\(storeManager.remoteThemes.count))")
-                                ForEach(storeManager.categorizedSections) { sec in
-                                    categoryFilterChip(id: sec.id, title: "\(sec.title) (\(sec.items.count))")
+                VStack(alignment: .leading, spacing: 20) {
+                    // Card thông tin Repo
+                    HStack(alignment: .top, spacing: 14) {
+                        Group {
+                            if let iconURL = storeManager.repoHeaderIconURL {
+                                AsyncImage(url: iconURL) { phase in
+                                    if case .success(let img) = phase {
+                                        img.resizable().scaledToFill()
+                                    } else {
+                                        repoIconFallback
+                                    }
                                 }
+                            } else {
+                                repoIconFallback
                             }
-                            .padding(.horizontal, 16)
                         }
-                        .padding(.top, 12)
-                    }
+                        .frame(width: 56, height: 56)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                    // Hiển thị từng ngăn theo đúng category
-                    ForEach(sections) { section in
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text(section.title)
-                                    .font(.title3.bold())
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Text("\(section.items.count)")
-                                    .font(.caption.weight(.semibold))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(title)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+
+                            if !storeManager.repoDescription.isEmpty {
+                                Text(storeManager.repoDescription)
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .background(Color(.secondarySystemFill))
-                                    .clipShape(Capsule())
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .padding(.horizontal, 16)
 
-                            LazyVGrid(columns: columns, spacing: 14) {
-                                ForEach(section.items) { theme in
-                                    ThemeCard(
-                                        theme: theme,
-                                        themeStore: themeStore,
-                                        storeManager: storeManager,
-                                        onOpenDetail: { selectedPackage = theme }
+                            Text("\(storeManager.remoteThemes.count) gói")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                    // Danh sách Tag
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Tag")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+
+                        VStack(spacing: 0) {
+                            tagRowButton(
+                                title: "Tất cả gói",
+                                count: storeManager.remoteThemes.count,
+                                showDivider: !storeManager.tagGroups.isEmpty
+                            ) {
+                                activeTagSelection = ActiveTagSelection(
+                                    id: "__all__",
+                                    tagTitle: "Tất cả gói",
+                                    items: storeManager.remoteThemes
+                                )
+                            }
+
+                            ForEach(Array(storeManager.tagGroups.enumerated()), id: \.element.id) { index, group in
+                                tagRowButton(
+                                    title: group.title,
+                                    count: group.items.count,
+                                    showDivider: index < storeManager.tagGroups.count - 1
+                                ) {
+                                    activeTagSelection = ActiveTagSelection(
+                                        id: group.id,
+                                        tagTitle: group.title,
+                                        items: group.items
                                     )
                                 }
                             }
-                            .padding(.horizontal, 16)
                         }
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
                 }
-                .padding(.bottom, 20)
+                .padding(16)
             }
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button(action: backAction) {
                     HStack(spacing: 4) { Image(systemName: "chevron.left"); Text(L("theme_store_title")) }
                 }
             }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    if let r = storeManager.selectedRepository {
+                        Task { await storeManager.fetchThemes(from: r) }
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
         }
-        .sheet(item: $selectedPackage) { item in
+        .sheet(item: $activeTagSelection) { tagSel in
             NavigationStack {
-                RemotePackageDetailView(
-                    item: item,
+                ThemesListView(
+                    title: tagSel.tagTitle,
+                    repoName: title,
+                    items: tagSel.items,
                     themeStore: themeStore,
                     storeManager: storeManager
                 )
@@ -234,291 +269,336 @@ struct ThemesListView: View {
         }
     }
 
+    private var repoIconFallback: some View {
+        Image(systemName: "shippingbox.fill")
+            .font(.system(size: 24))
+            .foregroundStyle(.tint)
+    }
+
     @ViewBuilder
-    private func categoryFilterChip(id: String, title: String) -> some View {
-        let isSelected = selectedCategoryFilter == id
-        Button {
-            selectedCategoryFilter = id
-        } label: {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(isSelected ? AppTheme.accent : Color(.secondarySystemGroupedBackground))
-                .foregroundColor(isSelected ? .white : .primary)
-                .clipShape(Capsule())
+    private func tagRowButton(title: String, count: Int, showDivider: Bool, action: @escaping () -> Void) -> some View {
+        VStack(spacing: 0) {
+            Button(action: action) {
+                HStack(spacing: 12) {
+                    Image(systemName: "shippingbox.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.tint)
+                        .frame(width: 34, height: 34)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("\(count) gói")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showDivider {
+                Divider().padding(.leading, 60)
+            }
+        }
+    }
+}
+
+// MARK: - Danh sách gói khi ấn vào một mục/tag (Dạng hàng như ảnh "Tất cả gói")
+
+struct ThemesListView: View {
+    let title: String
+    let repoName: String
+    let items: [RemoteTheme]
+    @ObservedObject var themeStore: PasscodeThemeStore
+    @ObservedObject var storeManager: ThemeStoreManager
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedPackage: RemoteTheme?
+
+    var body: some View {
+        ScrollView {
+            if items.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48)).foregroundStyle(.secondary)
+                    Text(L("theme_store_no_themes")).foregroundColor(.secondary)
+                }.padding(.top, 60)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, theme in
+                        ThemeListRow(theme: theme) {
+                            selectedPackage = theme
+                        }
+                        if index < items.count - 1 {
+                            Divider().padding(.leading, 68)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(16)
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Đóng") { dismiss() }
+            }
+        }
+        .sheet(item: $selectedPackage) { pkg in
+            NavigationStack {
+                RemotePackageDetailView(
+                    item: pkg,
+                    repoName: repoName,
+                    themeStore: themeStore,
+                    storeManager: storeManager
+                )
+            }
+        }
+    }
+}
+
+private struct ThemeListRow: View {
+    let theme: RemoteTheme
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                AsyncImage(url: theme.iconURL) { phase in
+                    switch phase {
+                    case .success(let img):
+                        img.resizable().scaledToFill()
+                    default:
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color(.tertiarySystemFill))
+                            .overlay(
+                                Image(systemName: theme.isEnsPackage ? "wrench.and.screwdriver.fill" : "app.fill")
+                                    .foregroundStyle(.secondary)
+                            )
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .background(Color(.tertiarySystemFill))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(theme.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if !theme.subtitle.isEmpty {
+                        Text(theme.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Text("\(theme.authors) · Phiên bản \(theme.displayVersion)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 }
 
-struct ThemeCard: View {
-    let theme: RemoteTheme
-    @ObservedObject var themeStore: PasscodeThemeStore
-    @ObservedObject var storeManager: ThemeStoreManager
-    let onOpenDetail: () -> Void
-
-    @State private var previewImage: UIImage?
-    @State private var isDownloading = false
-    @State private var showError = false
-    @State private var errorMsg = ""
-    @State private var ensInstalledSuccess = false
-
-    private var isDownloaded: Bool {
-        if theme.isEnsPackage {
-            return ensInstalledSuccess || zPatchStore.shared.patches.contains {
-                $0.bundleID.caseInsensitiveCompare(theme.bundleID) == .orderedSame && !theme.bundleID.isEmpty
-            }
-        }
-        return themeStore.themes.contains { $0.name == theme.name }
-    }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            // Bấm vào ảnh hoặc thông tin gói để mở trang chi tiết (icon, preview, bundleID, file đích, caption, tác giả, nút cài đặt)
-            Button {
-                onOpenDetail()
-            } label: {
-                VStack(spacing: 8) {
-                    ZStack(alignment: .bottomLeading) {
-                        if let img = previewImage {
-                            Image(uiImage: img)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(height: 120)
-                                .clipped()
-                                .cornerRadius(10)
-                        } else {
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.secondary.opacity(0.15))
-                                .frame(height: 120)
-                                .overlay(
-                                    Image(systemName: theme.isEnsPackage ? "wrench.and.screwdriver.fill" : "photo")
-                                        .font(.title2)
-                                        .foregroundStyle(.secondary)
-                                )
-                        }
-
-                        if !theme.icon.isEmpty, let iconURL = theme.iconURL {
-                            AsyncImage(url: iconURL) { phase in
-                                if case .success(let img) = phase {
-                                    img.resizable()
-                                        .scaledToFill()
-                                        .frame(width: 30, height: 30)
-                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                .stroke(Color.white.opacity(0.8), lineWidth: 1)
-                                        )
-                                        .padding(6)
-                                }
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(theme.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-
-                        if !theme.bundleID.isEmpty {
-                            Text(theme.bundleID)
-                                .font(.caption2.monospaced())
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        } else {
-                            Text(String(format: L("theme_store_by_author"), theme.authors))
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .buttonStyle(.plain)
-
-            if isDownloaded {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark.circle.fill").font(.caption2)
-                    Text(L("theme_store_downloaded")).font(.caption2.weight(.semibold))
-                }.foregroundColor(.green).frame(maxWidth: .infinity).frame(height: 32)
-            } else {
-                Button { download() } label: {
-                    HStack(spacing: 4) {
-                        if isDownloading { ProgressView().controlSize(.mini) }
-                        else { Image(systemName: "arrow.down.circle.fill").font(.caption2) }
-                        Text(isDownloading ? L("theme_store_downloading") : L("theme_store_download_btn")).font(.caption2.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity).frame(height: 32)
-                    .background(AppTheme.accent).foregroundColor(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).disabled(isDownloading)
-            }
-        }
-        .padding(10).background(Color(.secondarySystemGroupedBackground)).cornerRadius(14)
-        .task { await loadPreview() }
-        .alert(L("alert_error"), isPresented: $showError) { Button(L("alert_ok")) {} } message: { Text(errorMsg) }
-    }
-
-    private func loadPreview() async {
-        guard let url = theme.previewURL ?? theme.iconURL else { return }
-        if let (data, _) = try? await URLSession.shared.data(from: url), let img = UIImage(data: data) {
-            await MainActor.run { previewImage = img }
-        }
-    }
-
-    private func download() {
-        isDownloading = true
-        Task {
-            do {
-                try await storeManager.downloadAndImportTheme(theme, themeStore: themeStore)
-                await MainActor.run {
-                    isDownloading = false
-                    if theme.isEnsPackage { ensInstalledSuccess = true }
-                }
-            } catch {
-                await MainActor.run { isDownloading = false; errorMsg = error.localizedDescription; showError = true }
-            }
-        }
-    }
-}
-
-// MARK: - Trang chi tiết gói Patch / Theme khi bấm vào
+// MARK: - Trang chi tiết gói khi ấn vào (Khớp ảnh "Capcut")
 
 struct RemotePackageDetailView: View {
     let item: RemoteTheme
+    let repoName: String
     @ObservedObject var themeStore: PasscodeThemeStore
     @ObservedObject var storeManager: ThemeStoreManager
 
     @Environment(\.dismiss) private var dismiss
     @State private var isInstalling = false
+    @State private var isInstalled = false
     @State private var showAlert = false
     @State private var alertTitle = ""
     @State private var alertMessage = ""
 
-    var body: some View {
-        Form {
-            // 1. Icon + Tên gói + Người đăng + Nút Cài đặt
-            Section {
-                HStack(spacing: 14) {
-                    AsyncImage(url: item.iconURL) { phase in
-                        switch phase {
-                        case .success(let img):
-                            img.resizable().scaledToFill()
-                        default:
-                            Image(systemName: item.isEnsPackage ? "wrench.and.screwdriver.fill" : "lock.rectangle.fill")
-                                .resizable()
-                                .scaledToFit()
-                                .padding(12)
-                                .foregroundStyle(.tint)
-                        }
-                    }
-                    .frame(width: 60, height: 60)
-                    .background(Color(.tertiarySystemFill))
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.name)
-                            .font(.headline)
-
-                        Text("Người đăng: \(item.authors)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        Text("Mục: \(item.displayCategory)")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(Color(.secondarySystemFill))
-                            .clipShape(Capsule())
-                    }
-                }
-                .padding(.vertical, 4)
-
-                Button {
-                    install()
-                } label: {
-                    HStack {
-                        Spacer()
-                        if isInstalling {
-                            ProgressView().tint(.white)
-                            Text(L("theme_store_downloading")).font(.headline)
-                        } else {
-                            Image(systemName: "arrow.down.circle.fill")
-                            Text("Cài đặt").font(.headline)
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 10)
-                    .background(AppTheme.accent)
-                    .foregroundColor(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(isInstalling)
-            }
-
-            // 2. Bundle ID & File đích (nếu có khai báo trong JSON)
-            if !item.bundleID.isEmpty || !item.targetFile.isEmpty {
-                Section(header: Text("Thông tin đích")) {
-                    if !item.bundleID.isEmpty {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Bundle ID")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(item.bundleID)
-                                .font(.subheadline.monospaced())
-                                .textSelection(.enabled)
-                        }
-                    }
-                    if !item.targetFile.isEmpty {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("File đích")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(ToolRunner.normalizeRelativePath(item.targetFile))
-                                .font(.subheadline.monospaced())
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
-            }
-
-            // 3. Caption / Mô tả gói
-            if !item.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Section(header: Text("Mô tả")) {
-                    Text(item.caption)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                }
-            }
-
-            // 4. Hình Preview
-            if let previewURL = item.previewURL {
-                Section(header: Text("Xem trước (Preview)")) {
-                    AsyncImage(url: previewURL) { phase in
-                        switch phase {
-                        case .empty:
-                            HStack { Spacer(); ProgressView(); Spacer() }.frame(height: 180)
-                        case .success(let image):
-                            image
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxWidth: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        case .failure:
-                            Text("Không tải được ảnh xem trước")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        @unknown default:
-                            EmptyView()
-                        }
-                    }
-                }
+    private var alreadyDownloaded: Bool {
+        if isInstalled { return true }
+        if item.isEnsPackage {
+            return !item.bundleID.isEmpty && zPatchStore.shared.patches.contains {
+                $0.bundleID.caseInsensitiveCompare(item.bundleID) == .orderedSame
             }
         }
+        return themeStore.themes.contains { $0.name == item.name }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // Card header gói + nút Cài đặt + lưu ý tương thích
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top, spacing: 14) {
+                        AsyncImage(url: item.iconURL) { phase in
+                            switch phase {
+                            case .success(let img):
+                                img.resizable().scaledToFill()
+                            default:
+                                RoundedRectangle(cornerRadius: 14)
+                                    .fill(Color(.tertiarySystemFill))
+                                    .overlay(
+                                        Image(systemName: item.isEnsPackage ? "wrench.and.screwdriver.fill" : "app.fill")
+                                            .font(.title2)
+                                            .foregroundStyle(.secondary)
+                                    )
+                            }
+                        }
+                        .frame(width: 68, height: 68)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.name)
+                                .font(.title3.bold())
+                                .foregroundStyle(.primary)
+
+                            if !item.subtitle.isEmpty {
+                                Text(item.subtitle)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            Text("\(item.authors) · \(repoName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            Text("🏷 \(item.displayVersion)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color(.tertiarySystemFill))
+                                .clipShape(Capsule())
+                                .padding(.top, 2)
+                        }
+                    }
+
+                    Button {
+                        install()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isInstalling {
+                                ProgressView().tint(Color(.systemBackground))
+                            }
+                            Text(isInstalling ? L("theme_store_downloading") : (alreadyDownloaded ? "Đã cài đặt" : "Cài đặt"))
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 42)
+                        .background(alreadyDownloaded ? Color.green.opacity(0.25) : Color.accentColor.opacity(0.55))
+                        .foregroundStyle(alreadyDownloaded ? Color.green : Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isInstalling)
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("Gói này có thể không tương thích với phiên bản iOS của bạn.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                // Phần Mô tả + Ảnh Preview
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Mô tả")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !item.detailTitle.isEmpty {
+                            Text(item.detailTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !item.caption.isEmpty {
+                            Text(item.caption)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !item.bundleID.isEmpty || !item.targetFile.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if !item.bundleID.isEmpty {
+                                    Text("Bundle ID: \(item.bundleID)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !item.targetFile.isEmpty {
+                                    Text("File đích: \(ToolRunner.normalizeRelativePath(item.targetFile))")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        if let previewURL = item.previewURL {
+                            AsyncImage(url: previewURL) { phase in
+                                switch phase {
+                                case .empty:
+                                    HStack { Spacer(); ProgressView(); Spacer() }.frame(height: 220)
+                                case .success(let image):
+                                    image
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(maxWidth: .infinity)
+                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                case .failure:
+                                    EmptyView()
+                                @unknown default:
+                                    EmptyView()
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -540,6 +620,7 @@ struct RemotePackageDetailView: View {
                 try await storeManager.downloadAndImportTheme(item, themeStore: themeStore)
                 await MainActor.run {
                     isInstalling = false
+                    isInstalled = true
                     alertTitle = "Cài đặt thành công"
                     alertMessage = item.isEnsPackage
                         ? "Đã cài đặt gói \"\(item.name)\". Hãy qua tab Apply để áp dụng."

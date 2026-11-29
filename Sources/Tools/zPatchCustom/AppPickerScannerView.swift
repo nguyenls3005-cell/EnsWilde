@@ -1,515 +1,565 @@
 import SwiftUI
-import Foundation
-import UIKit
-import Combine
+import UniformTypeIdentifiers
+import Darwin
+import ZIPFoundation
+import AirliftFFI
 
-struct ScannedAppEntry: Identifiable, Hashable {
+private struct ScannedAppFileEntry: Identifiable, Hashable {
     let id: String
-    let name: String
-    let bundleID: String
-    let containerUUID: String
-    let containerPath: String
-    let icon: UIImage?
+    let relativePath: String
+    let fullPath: String
+    let fileSize: Int64
 
-    static func == (lhs: ScannedAppEntry, rhs: ScannedAppEntry) -> Bool {
-        lhs.id == rhs.id && lhs.bundleID == rhs.bundleID
-    }
-    func hash(into hasher: inout Hasher) {
-        hasher.combine(id); hasher.combine(bundleID)
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
     }
 }
 
-private enum AppScannerEngine {
+private enum AppPickerContainerScanner {
     private static let fm = FileManager.default
-    private static let dataRoots: [String] = [
-        CSStoreEngine.normalizeVarPath(FSURL.appContainers.path),
-        "/private/var/mobile/Containers/Data/Application",
-        "/var/mobile/Containers/Data/Application",
-        "/private/var/containers/Data/Application"
-    ]
-    private static let bundleRoots: [String] = [
-        "/private/var/containers/Bundle/Application",
-        "/var/containers/Bundle/Application"
-    ]
 
-    private static func normalizePath(_ raw: String) -> String {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return "" }
-        let std = (t as NSString).standardizingPath
-        var norm = CSStoreEngine.normalizeVarPath(std)
-        while norm.count > 1 && norm.hasSuffix("/") { norm.removeLast() }
-        return norm
-    }
+    static func resolveContainerDirectory(for rawBundleOrUUID: String, preferredRelPath: String = "") -> String? {
+        let trimmed = rawBundleOrUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
 
-    private static func isUUIDString(_ v: String) -> Bool {
-        UUID(uuidString: v.trimmingCharacters(in: .whitespacesAndNewlines)) != nil
-    }
-
-    private static func cleanBundleID(_ raw: String?, uuid: String) -> String? {
-        guard let raw else { return nil }
-        let norm = zPatchItem.normalizedBundleID(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !norm.isEmpty else { return nil }
-        if norm.caseInsensitiveCompare(uuid) == .orderedSame { return nil }
-        if isUUIDString(norm) { return nil }
-        return norm
-    }
-
-    private static func resolveDisplayName(bundleID: String, uuid: String, detectedName: String?) -> String {
-        if let det = detectedName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !det.isEmpty, !isUUIDString(det),
-           det.caseInsensitiveCompare(uuid) != .orderedSame {
-            return det
+        if trimmed.hasPrefix("/") {
+            let norm = ToolRunner.normalizeFullDestinationPath(trimmed)
+            let comps = norm.components(separatedBy: "/")
+            if let appIdx = comps.firstIndex(of: "Application"), appIdx + 1 < comps.count {
+                let uuid = comps[appIdx + 1]
+                if UUID(uuidString: uuid) != nil {
+                    return "/private/var/mobile/Containers/Data/Application/\(uuid)"
+                }
+            }
         }
-        if let cached = zPatchStore.shared.cachedAppName(for: bundleID)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !cached.isEmpty, !isUUIDString(cached),
-           cached.caseInsensitiveCompare(uuid) != .orderedSame {
-            return cached
+
+        if UUID(uuidString: trimmed) != nil {
+            return "/private/var/mobile/Containers/Data/Application/\(trimmed.uppercased())"
         }
-        if isUUIDString(bundleID) || bundleID.caseInsensitiveCompare(uuid) == .orderedSame {
-            return "App (\(String(uuid.prefix(8)).uppercased()))"
+
+        let bid = zPatchItem.normalizedBundleID(trimmed)
+
+        if let cached = zPatchStore.shared.patches.first(where: {
+            zPatchItem.normalizedBundleID($0.bundleID).caseInsensitiveCompare(bid) == .orderedSame &&
+            !($0.cachedDestinationPath ?? "").isEmpty
+        })?.cachedDestinationPath {
+            let norm = ToolRunner.normalizeFullDestinationPath(cached)
+            let comps = norm.components(separatedBy: "/")
+            if let appIdx = comps.firstIndex(of: "Application"), appIdx + 1 < comps.count {
+                let uuid = comps[appIdx + 1]
+                if UUID(uuidString: uuid) != nil {
+                    return "/private/var/mobile/Containers/Data/Application/\(uuid)"
+                }
+            }
         }
-        let parts = bundleID.split(separator: ".").map(String.init)
-        return parts.last?.capitalized ?? bundleID
+
+        if let rec = CSStoreEngine.shared.allAppRecords().first(where: {
+            zPatchItem.normalizedBundleID($0.bundleID).caseInsensitiveCompare(bid) == .orderedSame && !$0.dataContainerPath.isEmpty
+        }) {
+            return CSStoreEngine.normalizeVarPath(rec.dataContainerPath)
+        }
+
+        let roots = [
+            "/private/var/mobile/Containers/Data/Application",
+            "/var/mobile/Containers/Data/Application",
+            "/private/var/containers/Data/Application"
+        ]
+        let cleanRel = ToolRunner.normalizeRelativePath(preferredRelPath)
+        var fallbackPrefMatch: String?
+
+        for root in roots {
+            _ = grantRead(at: root)
+            var dirs = fsHandlers.getDirPaths(root, forceRefresh: true)
+            if dirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
+                dirs = names.map { (root as NSString).appendingPathComponent($0) }
+            }
+            for dirPath in dirs {
+                let uuid = (dirPath as NSString).lastPathComponent
+                guard UUID(uuidString: uuid) != nil else { continue }
+
+                if let xattrBid = getBIDFromXattr(URL(fileURLWithPath: dirPath)),
+                   zPatchItem.normalizedBundleID(xattrBid).caseInsensitiveCompare(bid) == .orderedSame {
+                    return dirPath
+                }
+
+                let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+                if let data = try? readDataSafe(at: metaPath),
+                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                   let mcmBid = plist["MCMMetadataIdentifier"] as? String,
+                   zPatchItem.normalizedBundleID(mcmBid).caseInsensitiveCompare(bid) == .orderedSame {
+                    return dirPath
+                }
+
+                let prefPath = (dirPath as NSString).appendingPathComponent("Library/Preferences/\(bid).plist")
+                if grantRead(at: prefPath),
+                   (fm.fileExists(atPath: prefPath) || (try? readDataSafe(at: prefPath)) != nil) {
+                    if cleanRel.isEmpty {
+                        return dirPath
+                    }
+                    let probe = (dirPath as NSString).appendingPathComponent(cleanRel)
+                    if fm.fileExists(atPath: probe) {
+                        return dirPath
+                    }
+                    fallbackPrefMatch = dirPath
+                }
+            }
+        }
+
+        return fallbackPrefMatch
     }
 
     @discardableResult
-    private static func grantRead(at path: String) -> Bool {
-        let norm = normalizePath(path)
-        guard !norm.isEmpty else { return false }
-        let r = wq.grantAccess(path: norm, requireWrite: false, allowFsgetpathFallback: true)
-        if r.0 { return true }
-        let (fsHandle, _) = NativeWorseQuery.shared.grantViaFsgetpath(
-            targetFile: norm, requireWrite: false, allowRecursiveWq: false)
-        return fsHandle >= 0
+    static func grantRead(at path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let std = (trimmed as NSString).standardizingPath
+        let parent = (std as NSString).deletingLastPathComponent
+        if !parent.isEmpty && parent != "/" {
+            _ = wq.grantAccess(path: parent, requireWrite: false, allowFsgetpathFallback: true)
+        }
+        let res = wq.grantAccess(path: std, requireWrite: false, allowFsgetpathFallback: true)
+        if res.0 || fm.isReadableFile(atPath: std) {
+            return true
+        }
+        let (fd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
+            targetFile: std,
+            requireWrite: false,
+            allowRecursiveWq: true
+        )
+        if fd >= 0 {
+            Darwin.close(Int32(truncatingIfNeeded: fd))
+            return true
+        }
+        return false
     }
 
-    private static func listSubdirectories(at rootPath: String, forceRefresh: Bool) -> [String] {
-        let norm = normalizePath(rootPath)
-        guard !norm.isEmpty else { return [] }
-        _ = grantRead(at: norm)
-
-        var dirs = fsHandlers.getDirPaths(norm, forceRefresh: forceRefresh)
-        if dirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: norm) {
-            dirs = names.compactMap { name in
-                let full = (norm as NSString).appendingPathComponent(name)
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
-                    return full
-                }
-                return nil
-            }
-        }
-        return dirs
-    }
-
-    private static var iconCache: [String: UIImage] = [:]
-
-    private static func iconForBundleID(_ bundleID: String, appPathHint: String?) -> UIImage? {
-        if isUUIDString(bundleID) { return nil }
-        if let c = iconCache[bundleID] { return c }
-        if let zp = zPatchStore.shared.cachedAppIcon(for: bundleID) {
-            iconCache[bundleID] = zp
-            return zp
-        }
-
-        guard let appPath = appPathHint, !appPath.isEmpty else { return nil }
-        let norm = normalizePath(appPath)
-        _ = grantRead(at: norm)
-
-        var candidates: [String] = []
-        let infoPath = (norm as NSString).appendingPathComponent("Info.plist")
-        _ = grantRead(at: infoPath)
-
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: infoPath)),
-           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-            for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
-                if let icons = plist[key] as? [String: Any],
-                   let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
-                   let files = primary["CFBundleIconFiles"] as? [String] {
-                    candidates.append(contentsOf: files)
-                }
-            }
-            if let files = plist["CFBundleIconFiles"] as? [String] {
-                candidates.append(contentsOf: files)
-            }
-            if let single = plist["CFBundleIconFile"] as? String {
-                candidates.append(single)
-            }
-        }
-
-        for base in candidates.reversed() {
-            for suffix in ["@3x.png", "@2x.png", "@2x~ipad.png", ".png"] {
-                let name = base.hasSuffix(".png") ? base : "\(base)\(suffix)"
-                let p = (norm as NSString).appendingPathComponent(name)
-                _ = grantRead(at: p)
-                if let img = UIImage(contentsOfFile: p) {
-                    iconCache[bundleID] = img
-                    return img
-                }
-            }
-        }
-
-        for name in ["AppIcon60x60@3x.png","AppIcon60x60@2x.png","AppIcon60x60.png",
-                     "AppIcon76x76@2x~ipad.png","AppIcon76x76.png",
-                     "Icon-60@3x.png","Icon-60@2x.png","Icon-76@2x.png",
-                     "Icon@2x.png","Icon.png","AppIcon.png"] {
-            let p = (norm as NSString).appendingPathComponent(name)
-            _ = grantRead(at: p)
-            if let img = UIImage(contentsOfFile: p) {
-                iconCache[bundleID] = img
-                return img
-            }
-        }
-
-        return nil
-    }
-
-    static func scan(forceRefresh: Bool = false, onPartialResult: (([ScannedAppEntry]) -> Void)? = nil) -> [ScannedAppEntry] {
-        if forceRefresh {
-            fsHandlers.invalidateCache()
-            clearXattrBIDCache()
-            iconCache.removeAll()
-        }
-
-        var entries: [ScannedAppEntry] = []
-        var processedUUIDs = Set<String>()
-        var processedBundleIDs = Set<String>()
-
-        func sortedEntries() -> [ScannedAppEntry] {
-            entries.sorted {
-                let cmp = $0.name.localizedCaseInsensitiveCompare($1.name)
-                if cmp == .orderedSame {
-                    return $0.bundleID.localizedCaseInsensitiveCompare($1.bundleID) == .orderedAscending
-                }
-                return cmp == .orderedAscending
-            }
-        }
-
-        // Bước 1: Quét từ CSStoreEngine và đẩy lên UI ngay nếu có
-        let records = CSStoreEngine.shared.allAppRecords()
-        for rec in records {
-            let bid = zPatchItem.normalizedBundleID(rec.bundleID)
-            guard !bid.isEmpty else { continue }
-
-            let uuid = rec.dataContainerPath.isEmpty ? "" : (rec.dataContainerPath as NSString).lastPathComponent
-            if !uuid.isEmpty { processedUUIDs.insert(uuid.lowercased()) }
-            processedBundleIDs.insert(bid.lowercased())
-
-            let name = resolveDisplayName(bundleID: bid, uuid: uuid, detectedName: rec.name)
-            let icon = iconForBundleID(bid, appPathHint: rec.appBundlePath)
-
-            entries.append(ScannedAppEntry(
-                id: "\(uuid)_\(bid.lowercased())",
-                name: name,
-                bundleID: bid,
-                containerUUID: uuid,
-                containerPath: rec.dataContainerPath,
-                icon: icon
-            ))
-        }
-        if !entries.isEmpty {
-            onPartialResult?(sortedEntries())
-        }
-
-        // Bước 2: Quét tuần tự từng Data Container (tránh xung đột FFI/XPC đa luồng)
-        var uniqueDataRoots: [String] = []
-        for root in dataRoots {
-            let norm = normalizePath(root)
-            if !norm.isEmpty && !uniqueDataRoots.contains(norm) {
-                uniqueDataRoots.append(norm)
-            }
-        }
-
-        for root in uniqueDataRoots {
-            let actualContainers = listSubdirectories(at: root, forceRefresh: forceRefresh)
-            for path in actualContainers {
-                let uuid = (path as NSString).lastPathComponent
-                let uuidLower = uuid.lowercased()
-                guard !uuidLower.isEmpty, !processedUUIDs.contains(uuidLower) else { continue }
-
-                var bid = getBIDFromXattr(URL(fileURLWithPath: path))
-                if bid == nil {
-                    _ = grantRead(at: path)
-                    let metaPath = (path as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-                    _ = grantRead(at: metaPath)
-                    if let data = try? Data(contentsOf: URL(fileURLWithPath: metaPath)),
-                       let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-                        bid = dict["MCMMetadataIdentifier"] as? String
+    static func readDataSafe(at path: String) throws -> Data {
+        _ = grantRead(at: path)
+        let fd = Darwin.open(path, O_RDONLY)
+        if fd >= 0 {
+            defer { Darwin.close(Int32(truncatingIfNeeded: fd)) }
+            var st = stat()
+            if fstat(fd, &st) == 0, st.st_size >= 0 {
+                let total = Int(st.st_size)
+                if total == 0 { return Data() }
+                var buf = [UInt8](repeating: 0, count: total)
+                var off = 0
+                while off < total {
+                    let n = buf.withUnsafeMutableBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return -1 }
+                        return Darwin.read(fd, base.advanced(by: off), total - off)
                     }
+                    if n > 0 { off += n }
+                    else if n == 0 { break }
+                    else if errno == EINTR { continue }
+                    else { break }
+                }
+                if off == total { return Data(buf) }
+            }
+        }
+        return try Data(contentsOf: URL(fileURLWithPath: path))
+    }
+
+    static func scanFiles(in containerPath: String, maxDepth: Int = 5, maxFiles: Int = 600) -> [ScannedAppFileEntry] {
+        let normRoot = ToolRunner.normalizeFullDestinationPath(containerPath)
+        _ = grantRead(at: normRoot)
+
+        var results: [ScannedAppFileEntry] = []
+        var visitedDirs = Set<String>()
+
+        func walk(dirPath: String, depth: Int) {
+            if depth > maxDepth || results.count >= maxFiles { return }
+            let stdDir = (dirPath as NSString).standardizingPath
+            if visitedDirs.contains(stdDir) { return }
+            visitedDirs.insert(stdDir)
+
+            _ = grantRead(at: stdDir)
+            var entries: [String] = []
+            if let names = try? fm.contentsOfDirectory(atPath: stdDir) {
+                entries = names
+            } else {
+                entries = fsHandlers.getDirPaths(stdDir, forceRefresh: false).map { ($0 as NSString).lastPathComponent }
+            }
+
+            for name in entries.sorted() {
+                if results.count >= maxFiles { break }
+                if name == "." || name == ".." { continue }
+
+                let full = (stdDir as NSString).appendingPathComponent(name)
+                let relRaw = full.hasPrefix(normRoot + "/")
+                    ? String(full.dropFirst((normRoot + "/").count))
+                    : name
+                let relClean = ToolRunner.normalizeRelativePath(relRaw)
+
+                var isDir: ObjCBool = false
+                let exists = fm.fileExists(atPath: full, isDirectory: &isDir)
+                var fileSize: Int64 = 0
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let sz = attrs[.size] as? NSNumber {
+                    fileSize = sz.int64Value
                 }
 
-                if let validBid = cleanBundleID(bid, uuid: uuid) {
-                    processedUUIDs.insert(uuidLower)
-                    processedBundleIDs.insert(validBid.lowercased())
-                    let finalName = resolveDisplayName(bundleID: validBid, uuid: uuid, detectedName: nil)
-                    entries.append(ScannedAppEntry(
-                        id: "\(uuidLower)_\(validBid.lowercased())",
-                        name: finalName,
-                        bundleID: validBid,
-                        containerUUID: uuid,
-                        containerPath: path,
-                        icon: iconForBundleID(validBid, appPathHint: nil)
+                if exists && isDir.boolValue {
+                    walk(dirPath: full, depth: depth + 1)
+                } else {
+                    results.append(ScannedAppFileEntry(
+                        id: "\(relClean)_\(fileSize)",
+                        relativePath: relClean,
+                        fullPath: full,
+                        fileSize: fileSize
                     ))
                 }
             }
-            if !entries.isEmpty {
-                onPartialResult?(sortedEntries())
-            }
         }
 
-        // Bước 3: Quét Bundle Containers (.app/Info.plist) nếu vẫn còn app chưa có
-        var uniqueBundleRoots: [String] = []
-        for root in bundleRoots {
-            let norm = normalizePath(root)
-            if !norm.isEmpty && !uniqueBundleRoots.contains(norm) {
-                uniqueBundleRoots.append(norm)
-            }
-        }
-
-        for bRoot in uniqueBundleRoots {
-            let bundleContainers = listSubdirectories(at: bRoot, forceRefresh: forceRefresh)
-            for bContainer in bundleContainers {
-                let uuid = (bContainer as NSString).lastPathComponent
-                _ = grantRead(at: bContainer)
-                guard let subItems = try? fm.contentsOfDirectory(atPath: bContainer) else { continue }
-                for item in subItems where item.hasSuffix(".app") {
-                    let appPath = (bContainer as NSString).appendingPathComponent(item)
-                    _ = grantRead(at: appPath)
-                    let infoPath = (appPath as NSString).appendingPathComponent("Info.plist")
-                    _ = grantRead(at: infoPath)
-                    guard let data = try? Data(contentsOf: URL(fileURLWithPath: infoPath)),
-                          let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                          let rawBid = plist["CFBundleIdentifier"] as? String,
-                          let validBid = cleanBundleID(rawBid, uuid: uuid),
-                          !processedBundleIDs.contains(validBid.lowercased()) else { continue }
-
-                    processedBundleIDs.insert(validBid.lowercased())
-                    let detName = (plist["CFBundleDisplayName"] as? String) ?? (plist["CFBundleName"] as? String)
-                    let finalName = resolveDisplayName(bundleID: validBid, uuid: uuid, detectedName: detName)
-                    entries.append(ScannedAppEntry(
-                        id: "\(uuid)_\(validBid.lowercased())",
-                        name: finalName,
-                        bundleID: validBid,
-                        containerUUID: uuid,
-                        containerPath: "",
-                        icon: iconForBundleID(validBid, appPathHint: appPath)
-                    ))
-                }
-            }
-        }
-
-        return sortedEntries()
-    }
-}
-
-@MainActor
-private final class AppScannerVM: ObservableObject {
-    @Published var apps: [ScannedAppEntry] = []
-    @Published var searchText: String = ""
-    @Published var isScanning: Bool = false
-    @Published var statusMessage: String = "Đang chuẩn bị quét..."
-
-    private let scanQueue = DispatchQueue(label: "com.enswilde.appscanner.serial", qos: .userInitiated)
-
-    var filteredApps: [ScannedAppEntry] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return apps }
-        return apps.filter {
-            $0.name.lowercased().contains(q) ||
-            $0.bundleID.lowercased().contains(q) ||
-            $0.containerUUID.lowercased().contains(q)
-        }
-    }
-
-    func scan(forceRefresh: Bool = false) {
-        guard !isScanning else { return }
-        isScanning = true
-        statusMessage = "Đang quét danh sách app..."
-
-        scanQueue.async {
-            let result = AppScannerEngine.scan(forceRefresh: forceRefresh) { partial in
-                DispatchQueue.main.async {
-                    self.apps = partial
-                    self.statusMessage = "Đang quét... tìm thấy \(partial.count) app"
-                }
-            }
-            DispatchQueue.main.async {
-                self.apps = result
-                self.isScanning = false
-                self.statusMessage = result.isEmpty
-                    ? "Không tìm thấy app (0 app) -- có thể nhập tay Bundle ID bên dưới"
-                    : "Đã quét xong: \(result.count) app"
-            }
+        walk(dirPath: normRoot, depth: 0)
+        return results.sorted {
+            $0.relativePath.localizedCaseInsensitiveCompare($1.relativePath) == .orderedAscending
         }
     }
 }
 
 struct AppPickerScannerView: View {
-    @Binding var selectedBundleID: String
-    var onSelectApp: ((ScannedAppEntry) -> Void)? = nil
+    @Binding var bundleID: String
+    @Binding var relativeDestPath: String
+    @Binding var sourcePath: String
+    var onSavePatch: (() -> Void)? = nil
 
-    @StateObject private var vm = AppScannerVM()
     @Environment(\.dismiss) private var dismiss
-    @State private var manualBundleID: String = ""
-    @State private var manualAppName: String = ""
+
+    @State private var resolvedContainerPath: String = ""
+    @State private var scannedFiles: [ScannedAppFileEntry] = []
+    @State private var fileSearchText: String = ""
+    @State private var isScanningFiles = false
+    @State private var scanStatusText: String = "Nhập Bundle ID/UUID rồi bấm Quét file"
+
+    @State private var showFileImporter = false
+    @State private var showEnsImporter = false
+    @State private var statusBanner: String?
+    @State private var isErrorBanner = false
+
+    init(
+        bundleID: Binding<String> = .constant(""),
+        relativeDestPath: Binding<String> = .constant(""),
+        sourcePath: Binding<String> = .constant(""),
+        onSavePatch: (() -> Void)? = nil
+    ) {
+        self._bundleID = bundleID
+        self._relativeDestPath = relativeDestPath
+        self._sourcePath = sourcePath
+        self.onSavePatch = onSavePatch
+    }
+
+    private var filteredFiles: [ScannedAppFileEntry] {
+        let q = fileSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return scannedFiles }
+        return scannedFiles.filter { $0.relativePath.lowercased().contains(q) }
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Danh sách app (\(vm.filteredApps.count))")
-                            .font(.subheadline.weight(.semibold))
-                        Text(vm.statusMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        vm.scan(forceRefresh: true)
-                    } label: {
-                        HStack(spacing: 5) {
-                            if vm.isScanning {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            Text(vm.isScanning ? "Đang quét" : "Quét lại")
-                                .font(.caption.weight(.semibold))
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(vm.isScanning)
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 10)
-                .background(Color(.secondarySystemBackground))
+            Form {
+                Section(header: Text("1. Bundle ID / UUID & Quét file đích")) {
+                    TextField("Bundle ID (vd: com.lemon.lvoverseas) hoặc UUID", text: $bundleID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
 
-                if vm.isScanning && vm.apps.isEmpty {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text("Đang quét danh sách app & container...")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if vm.filteredApps.isEmpty && !vm.isScanning {
-                    Form {
-                        Section(header: Text("Nhập tay Bundle ID khi không quét được")) {
-                            TextField("Bundle ID (vd: com.lemon.lvoverseas)", text: $manualBundleID)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            TextField("Tên app (tuỳ chọn)", text: $manualAppName)
-                            Button("Dùng Bundle ID này") {
-                                let clean = zPatchItem.normalizedBundleID(manualBundleID)
-                                guard !clean.isEmpty else { return }
-                                let finalName = manualAppName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    ? (clean.split(separator: ".").last.map(String.init)?.capitalized ?? clean)
-                                    : manualAppName.trimmingCharacters(in: .whitespacesAndNewlines)
-                                selectedBundleID = clean
-                                let icon = zPatchStore.shared.cachedAppIcon(for: clean)
-                                zPatchStore.shared.registerAppMeta(bundleID: clean, appName: finalName, icon: icon)
-                                onSelectApp?(ScannedAppEntry(
-                                    id: clean.lowercased(),
-                                    name: finalName,
-                                    bundleID: clean,
-                                    containerUUID: "",
-                                    containerPath: "",
-                                    icon: icon
-                                ))
-                                dismiss()
+                    TextField("Đường dẫn file đích (vd: Library/Cookies/Cookies.binarycookies)", text: $relativeDestPath)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack {
+                        Button {
+                            scanContainerFiles()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isScanningFiles {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                }
+                                Text(isScanningFiles ? "Đang quét file..." : "Quét danh sách file")
                             }
-                            .disabled(zPatchItem.normalizedBundleID(manualBundleID).isEmpty)
+                        }
+                        .disabled(isScanningFiles || bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Spacer()
+
+                        if !resolvedContainerPath.isEmpty {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
                         }
                     }
-                } else {
-                    List(vm.filteredApps) { app in
-                        AppScannerRowButton(app: app) { resolvedIcon in
-                            selectedBundleID = app.bundleID
-                            if !app.containerPath.isEmpty {
-                                zPatchStore.shared.registerContainer(
-                                    bundleID: app.bundleID,
-                                    containerPath: app.containerPath
-                                )
+
+                    Text(scanStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !scannedFiles.isEmpty {
+                    Section(header: Text("Danh sách file quét được (\(filteredFiles.count))")) {
+                        TextField("Lọc tên file / thư mục...", text: $fileSearchText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        ForEach(filteredFiles.prefix(80)) { file in
+                            Button {
+                                relativeDestPath = ToolRunner.normalizeRelativePath(file.relativePath)
+                                statusBanner = "Đã chọn file đích: \(relativeDestPath)"
+                                isErrorBanner = false
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: relativeDestPath == file.relativePath ? "checkmark.circle.fill" : "doc.fill")
+                                        .foregroundStyle(relativeDestPath == file.relativePath ? .green : .secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(file.relativePath)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                        Text(file.formattedSize)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
-                            let picked = ScannedAppEntry(
-                                id: app.id, name: app.name, bundleID: app.bundleID,
-                                containerUUID: app.containerUUID, containerPath: app.containerPath,
-                                icon: resolvedIcon
-                            )
-                            zPatchStore.shared.registerAppMeta(
-                                bundleID: app.bundleID, appName: app.name, icon: resolvedIcon
-                            )
-                            onSelectApp?(picked)
-                            dismiss()
+                            .buttonStyle(.plain)
                         }
                     }
-                    .listStyle(.plain)
+                }
+
+                Section(header: Text("2. Chọn file nguồn hoặc Import .ens")) {
+                    if !sourcePath.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("File nguồn hiện tại:")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text((sourcePath as NSString).lastPathComponent)
+                                .font(.subheadline.weight(.semibold))
+                            Text(sourcePath)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        HStack {
+                            Image(systemName: "doc.badge.plus")
+                            Text("Chọn file nguồn từ máy")
+                        }
+                    }
+
+                    Button {
+                        showEnsImporter = true
+                    } label: {
+                        HStack {
+                            Image(systemName: "square.and.arrow.down.on.square")
+                            Text("Import gói .ens trực tiếp")
+                        }
+                    }
+                }
+
+                if let banner = statusBanner {
+                    Section {
+                        Text(banner)
+                            .font(.caption)
+                            .foregroundStyle(isErrorBanner ? Color.red : Color.green)
+                    }
+                }
+
+                Section {
+                    Button {
+                        savePatchConfig()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text("Lưu & Áp dụng ngay")
+                                .font(.headline)
+                            Spacer()
+                        }
+                    }
+                    .disabled(bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .searchable(text: $vm.searchText, prompt: "Tìm tên app hoặc Bundle ID...")
-            .navigationTitle("Chọn từ danh sách")
+            .navigationTitle("AppPickerScannerView")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Đóng") { dismiss() }
                 }
             }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.item, .data, .archive],
+                allowsMultipleSelection: false
+            ) { result in
+                handlePickedFile(result: result, isEnsImport: false)
+            }
+            .fileImporter(
+                isPresented: $showEnsImporter,
+                allowedContentTypes: [.item, .data, .archive],
+                allowsMultipleSelection: false
+            ) { result in
+                handlePickedFile(result: result, isEnsImport: true)
+            }
             .onAppear {
-                if vm.apps.isEmpty {
-                    vm.scan(forceRefresh: true)
+                if !bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scannedFiles.isEmpty {
+                    scanContainerFiles()
                 }
             }
         }
     }
-}
 
-private struct AppScannerRowButton: View {
-    let app: ScannedAppEntry
-    let onTap: (UIImage?) -> Void
+    private func scanContainerFiles() {
+        let raw = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
 
-    @State private var lazyIcon: UIImage? = nil
+        isScanningFiles = true
+        scanStatusText = "Đang tìm container & quét file..."
+        let relHint = relativeDestPath
 
-    var body: some View {
-        Button {
-            onTap(lazyIcon ?? app.icon)
-        } label: {
-            HStack(spacing: 12) {
-                Group {
-                    if let img = lazyIcon ?? app.icon {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        Image(systemName: "app.fill")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 22, height: 22)
-                            .foregroundStyle(.tint)
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let dir = AppPickerContainerScanner.resolveContainerDirectory(for: raw, preferredRelPath: relHint) else {
+                DispatchQueue.main.async {
+                    self.isScanningFiles = false
+                    self.resolvedContainerPath = ""
+                    self.scannedFiles = []
+                    self.scanStatusText = "Không tìm thấy container cho \"\(raw)\" -- vẫn có thể nhập đường dẫn tay hoặc import .ens"
+                }
+                return
+            }
+
+            let files = AppPickerContainerScanner.scanFiles(in: dir)
+            let normBid = zPatchItem.normalizedBundleID(raw)
+            if !normBid.isEmpty {
+                zPatchStore.shared.registerContainer(bundleID: normBid, containerPath: dir)
+            }
+
+            DispatchQueue.main.async {
+                self.resolvedContainerPath = dir
+                self.scannedFiles = files
+                self.isScanningFiles = false
+                self.scanStatusText = files.isEmpty
+                    ? "Đã thấy container (\(dir)) nhưng thư mục trống hoặc bị hạn chế liệt kê"
+                    : "Tìm thấy \(files.count) file trong container"
+            }
+        }
+    }
+
+    private func handlePickedFile(result: Result<[URL], Error>, isEnsImport: Bool) {
+        switch result {
+        case .success(let urls):
+            guard let pickedURL = urls.first else { return }
+            let scoped = pickedURL.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { pickedURL.stopAccessingSecurityScopedResource() }
+            }
+
+            do {
+                let destDir = URL.documentsDirectory.appendingPathComponent("zPatchSources", isDirectory: true)
+                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                let cleanName = pickedURL.lastPathComponent.isEmpty ? (isEnsImport ? "patch.ens" : "file.bin") : pickedURL.lastPathComponent
+                let localDest = destDir.appendingPathComponent("\(UUID().uuidString)_\(cleanName)")
+                if FileManager.default.fileExists(atPath: localDest.path) {
+                    try FileManager.default.removeItem(at: localDest)
+                }
+                let data = try AppPickerContainerScanner.readDataSafe(at: pickedURL.path)
+                try data.write(to: localDest, options: .atomic)
+                sourcePath = localDest.path
+
+                if isEnsImport || cleanName.lowercased().hasSuffix(".ens") {
+                    let store = zPatchStore.shared
+                    store.ensureLoaded()
+                    switch store.importEnsAndApplyNow(from: localDest) {
+                    case .success(let imported):
+                        let detectedBid = zPatchItem.normalizedBundleID(imported.bundleID)
+                        if !detectedBid.isEmpty && bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            bundleID = detectedBid
+                        }
+                        if !imported.relativeDestPath.isEmpty && relativeDestPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            relativeDestPath = ToolRunner.normalizeRelativePath(imported.relativeDestPath)
+                        }
+                        statusBanner = "Đã import gói .ens thành công."
+                        isErrorBanner = false
+                    case .failure(let err):
+                        statusBanner = "Import .ens lỗi: \(err.localizedDescription)"
+                        isErrorBanner = true
                     }
+                } else {
+                    if relativeDestPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        relativeDestPath = "Library/Cookies/\(cleanName)"
+                    }
+                    statusBanner = "Đã chọn file nguồn: \(cleanName)"
+                    isErrorBanner = false
                 }
-                .frame(width: 40, height: 40)
-                .background(Color(.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } catch {
+                statusBanner = "Lỗi đọc file: \(error.localizedDescription)"
+                isErrorBanner = true
+            }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(app.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(app.bundleID)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        case .failure(let err):
+            statusBanner = "Lỗi chọn file: \(err.localizedDescription)"
+            isErrorBanner = true
+        }
+    }
+
+    private func savePatchConfig() {
+        let rawBid = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normBid = rawBid.hasPrefix("/") || UUID(uuidString: rawBid) != nil
+            ? rawBid
+            : zPatchItem.normalizedBundleID(rawBid)
+        guard !normBid.isEmpty else {
+            statusBanner = "Vui lòng nhập Bundle ID hoặc UUID hợp lệ."
+            isErrorBanner = true
+            return
+        }
+
+        let cleanRel = ToolRunner.normalizeRelativePath(relativeDestPath)
+        bundleID = normBid
+        relativeDestPath = cleanRel
+
+        let store = zPatchStore.shared
+        store.ensureLoaded()
+
+        if !resolvedContainerPath.isEmpty {
+            store.registerContainer(bundleID: normBid, containerPath: resolvedContainerPath)
+        }
+
+        var updatedExisting = false
+        for idx in store.patches.indices {
+            if store.patches[idx].bundleID.caseInsensitiveCompare(normBid) == .orderedSame ||
+               (!sourcePath.isEmpty && store.patches[idx].sourcePath == sourcePath) {
+                store.patches[idx].bundleID = normBid
+                if !cleanRel.isEmpty {
+                    store.patches[idx].relativeDestPath = cleanRel
                 }
+                if !sourcePath.isEmpty {
+                    store.patches[idx].sourcePath = sourcePath
+                }
+                store.patches[idx].isEnabled = true
+                store.patches[idx].cachedDestinationPath = store.patches[idx].fastPreviewPath
+                updatedExisting = true
             }
-            .padding(.vertical, 3)
         }
-        .onAppear {
-            if lazyIcon == nil {
-                lazyIcon = zPatchStore.shared.cachedAppIcon(for: app.bundleID)
-            }
+
+        if !updatedExisting {
+            let newItem = zPatchItem(
+                bundleID: normBid,
+                relativeDestPath: cleanRel.isEmpty ? "Library/Cookies/Cookies.binarycookies" : cleanRel,
+                sourcePath: sourcePath,
+                isEnabled: true
+            )
+            store.patches.append(newItem)
         }
+
+        store.isTweakEnabled = true
+        store.pendingApply = true
+        store.savePatches()
+        UserDefaults.standard.set(true, forKey: "ShowApplyTab")
+
+        onSavePatch?()
+        dismiss()
     }
 }
