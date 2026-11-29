@@ -51,15 +51,19 @@ private enum InstalledAppScanner {
             return cached
         }
 
+        if forceRefresh {
+            CSStoreEngine.shared.invalidateCache()
+            clearXattrBIDCache()
+        }
+
         let store = zPatchStore.shared
         store.ensureLoaded()
 
         var byLowerBID: [String: ScannedAppItem] = [:]
         var uuidToRecord: [String: (bid: String, name: String, containerPath: String)] = [:]
 
-        // 1. Nạp toàn bộ record từ CSStoreEngine (User + System + Internal)
-        let csRecords = CSStoreEngine.shared.allAppRecords()
-        for rec in csRecords {
+        // 1. Nạp từ CSStoreEngine snapshot
+        for rec in CSStoreEngine.shared.allAppRecords() {
             let cleanBID = zPatchItem.normalizedBundleID(rec.bundleID)
             guard !cleanBID.isEmpty else { continue }
 
@@ -81,7 +85,7 @@ private enum InstalledAppScanner {
             }
         }
 
-        // 2. Bổ sung từ zPatchStore patches (nếu có app chưa nằm trong CSStoreEngine)
+        // 2. Bổ sung từ zPatchStore patches
         for patch in store.patches {
             let cleanBID = zPatchItem.normalizedBundleID(patch.bundleID)
             guard !cleanBID.isEmpty else { continue }
@@ -120,8 +124,7 @@ private enum InstalledAppScanner {
             }
         }
 
-        // 3. Quét tên thư mục UUID trong /var/mobile/Containers/Data/Application để gắn containerPath
-        // và liệt kê các container UUID chưa map được trong LaunchServices
+        // 3. Đọc thư mục /var/mobile/Containers/Data/Application để gắn containerPath và bắt thêm UUID
         var seenUUIDs = Set<String>()
         for root in dataContainerRoots {
             guard let entries = try? fm.contentsOfDirectory(atPath: root), !entries.isEmpty else { continue }
@@ -143,17 +146,40 @@ private enum InstalledAppScanner {
                             isContainerUUIDOnly: false
                         )
                     }
-                } else {
-                    let uuidKey = "uuid_\(uuid.lowercased())"
-                    if byLowerBID[uuidKey] == nil {
-                        byLowerBID[uuidKey] = ScannedAppItem(
-                            id: uuidKey,
-                            name: "Container \(uuid.prefix(8))",
-                            bundleID: uuid,
-                            containerPath: fullContainer,
-                            isContainerUUIDOnly: true
+                    continue
+                }
+
+                if let rawXattrBID = getBIDFromXattr(URL(fileURLWithPath: fullContainer)) {
+                    let cleanBID = zPatchItem.normalizedBundleID(rawXattrBID)
+                    if !cleanBID.isEmpty {
+                        let key = cleanBID.lowercased()
+                        let displayName = bestAppName(
+                            rawName: nil,
+                            bundleID: cleanBID,
+                            cachedName: store.cachedAppName(for: cleanBID)
                         )
+                        if byLowerBID[key] == nil {
+                            byLowerBID[key] = ScannedAppItem(
+                                id: key,
+                                name: displayName,
+                                bundleID: cleanBID,
+                                containerPath: fullContainer,
+                                isContainerUUIDOnly: false
+                            )
+                        }
+                        continue
                     }
+                }
+
+                let uuidKey = "uuid_\(uuid.lowercased())"
+                if byLowerBID[uuidKey] == nil {
+                    byLowerBID[uuidKey] = ScannedAppItem(
+                        id: uuidKey,
+                        name: "Container \(uuid.prefix(8))",
+                        bundleID: uuid,
+                        containerPath: fullContainer,
+                        isContainerUUIDOnly: true
+                    )
                 }
             }
             if !seenUUIDs.isEmpty { break }

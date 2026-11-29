@@ -34,7 +34,8 @@ class CSStoreEngine {
     private var cachedSnapshot: StoreSnapshot?
     private var cacheTimestamp: Date?
     private let cacheLock = NSLock()
-    private let cacheTTL: TimeInterval = 30
+    private let cacheTTL: TimeInterval = 45
+    private let emptyCacheTTL: TimeInterval = 8
 
     private static func cleanPath(_ raw: String?) -> String? {
         guard let raw, !raw.isEmpty else { return nil }
@@ -46,7 +47,7 @@ class CSStoreEngine {
     }
 
     private static func cleanName(from dict: [String: Any], bundleID: String) -> String {
-        for key in ["CFBundleDisplayName", "CFBundleName", "itemName"] {
+        for key in ["CFBundleDisplayName", "CFBundleName", "itemName", "DisplayName", "Name"] {
             if let val = (dict[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !val.isEmpty {
                 return val
@@ -56,8 +57,10 @@ class CSStoreEngine {
     }
 
     private static func extractDataPath(from dict: [String: Any]) -> String {
-        guard let rawContainer = dict["Container"] as? String,
-              let cleaned = cleanPath(rawContainer) else {
+        let rawContainer = (dict["Container"] as? String)
+            ?? (dict["DataContainerPath"] as? String)
+            ?? (dict["EnvironmentVariables"] as? [String: Any])?["HOME"] as? String
+        guard let cleaned = cleanPath(rawContainer) else {
             return ""
         }
         if cleaned.hasPrefix("/") {
@@ -88,14 +91,22 @@ class CSStoreEngine {
     }
 
     private static func readPlistDict(at path: String) -> [String: Any]? {
-        let granted = wq.grantAccess(path: path, requireWrite: false, allowFsgetpathFallback: false)
+        let fm = FileManager.default
+        var didGrant = false
+
+        if !fm.isReadableFile(atPath: path) {
+            let granted = wq.grantAccess(path: path, requireWrite: false, allowFsgetpathFallback: false)
+            didGrant = granted.0
+        }
+
         defer {
-            if granted.0 {
+            if didGrant {
                 wq.releaseAccess(path: path)
             }
         }
 
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+        guard fm.isReadableFile(atPath: path),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
               !data.isEmpty,
               let parsed = try? PropertyListSerialization.propertyList(
                   from: data,
@@ -107,41 +118,20 @@ class CSStoreEngine {
         return parsed
     }
 
-    private func loadSnapshot() -> StoreSnapshot? {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-
-        if let cached = cachedSnapshot,
-           let ts = cacheTimestamp,
-           Date().timeIntervalSince(ts) < cacheTTL {
-            return cached
-        }
-
-        let candidates = [
-            Self.launchServicesMapPath,
-            "/private/var/mobile/Library/MobileInstallation/LastLaunchServicesMap.plist",
-            "/var/mobile/Library/Caches/com.apple.mobile.installation.plist"
-        ]
-
-        var plistDict: [String: Any]?
-        for path in candidates {
-            if let parsed = Self.readPlistDict(at: path), !parsed.isEmpty {
-                plistDict = parsed
-                break
-            }
-        }
-
-        guard let plist = plistDict else { return nil }
-
+    private func buildSnapshotFromPlist(_ plist: [String: Any]) -> StoreSnapshot {
         var records: [String: CSAppRecord] = [:]
         var dataMap: [String: String] = [:]
         var bundleMap: [String: String] = [:]
 
-        for sectionKey in ["User", "System", "Internal"] {
+        let sections = ["User", "System", "Internal"]
+        for sectionKey in sections {
             guard let section = plist[sectionKey] as? [String: Any] else { continue }
             for (rawBID, value) in section {
-                let bid = rawBID.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !bid.isEmpty, let dict = value as? [String: Any] else { continue }
+                guard let dict = value as? [String: Any] else { continue }
+                let bid = ((dict["CFBundleIdentifier"] as? String)
+                    ?? (dict["BundleIdentifier"] as? String)
+                    ?? rawBID).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !bid.isEmpty else { continue }
 
                 let lower = bid.lowercased()
                 let title = Self.cleanName(from: dict, bundleID: bid)
@@ -176,14 +166,55 @@ class CSStoreEngine {
             }
         }
 
-        let snap = StoreSnapshot(
+        return StoreSnapshot(
             recordsByLowerBID: records,
             dataByBundleID: dataMap,
             bundleByBundleID: bundleMap
         )
+    }
+
+    private func loadSnapshot(forceRefresh: Bool = false) -> StoreSnapshot? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+
+        if !forceRefresh, let cached = cachedSnapshot, let ts = cacheTimestamp {
+            let ttl = cached.recordsByLowerBID.isEmpty ? emptyCacheTTL : cacheTTL
+            if Date().timeIntervalSince(ts) < ttl {
+                return cached
+            }
+        }
+
+        let candidates = [
+            Self.launchServicesMapPath,
+            "/private/var/mobile/Library/MobileInstallation/LastLaunchServicesMap.plist",
+            "/var/mobile/Library/Caches/com.apple.mobile.installation.plist"
+        ]
+
+        var plistDict: [String: Any]?
+        for path in candidates {
+            if let parsed = Self.readPlistDict(at: path), !parsed.isEmpty {
+                plistDict = parsed
+                break
+            }
+        }
+
+        let snap: StoreSnapshot
+        if let plist = plistDict {
+            snap = buildSnapshotFromPlist(plist)
+        } else {
+            snap = StoreSnapshot(recordsByLowerBID: [:], dataByBundleID: [:], bundleByBundleID: [:])
+        }
+
         cachedSnapshot = snap
         cacheTimestamp = Date()
         return snap
+    }
+
+    func invalidateCache() {
+        cacheLock.lock()
+        cachedSnapshot = nil
+        cacheTimestamp = nil
+        cacheLock.unlock()
     }
 
     func allAppRecords() -> [CSAppRecord] {
