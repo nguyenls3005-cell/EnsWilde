@@ -3,7 +3,7 @@ import UIKit
 
 // MARK: - Màu chủ đạo tuỳ biến
 
-private enum StoreAccent {
+fileprivate enum StoreAccent {
     private static let storageKey = "EnsWilde.StoreAccentChoice"
 
     enum Preset: String, CaseIterable, Identifiable {
@@ -696,7 +696,7 @@ private struct ThemeListRow: View {
     }
 }
 
-// MARK: - Trang chi tiết gói (nhỏ gọn, không cục bọc thừa, 1 ảnh nhỏ bên trái / 3-4 ảnh nhỏ)
+// MARK: - Trang chi tiết gói
 
 struct RemotePackageDetailView: View {
     let item: RemoteTheme
