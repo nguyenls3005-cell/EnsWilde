@@ -2,6 +2,23 @@ import Foundation
 import Combine
 import Darwin
 import UIKit
+import CryptoKit
+import CommonCrypto
+
+struct PendingEncrypted3105Package {
+    let fileName: String
+    let packageID: String
+    let bundleID: String
+    let appName: String
+    let containerPath: String
+    let relativeDestPath: String
+    let sourceFileName: String
+    let kdfSalt: Data
+    let kdfIterations: Int
+    let wrappedContentKey: Data
+    let keyFingerprint: String
+    let encryptedPayload: Data
+}
 
 struct zPatchItem: Identifiable, Codable {
     var id: UUID
@@ -830,7 +847,119 @@ extension zPatchStore {
         }
     }
 
-    private func decodeAnyPackage(_ rawData: Data, fallbackName: String) throws -> zPatchEnsBundle {
+    private func derivePBKDF2Key(password: String, salt: Data, iterations: Int, keyLength: Int = 32) -> Data? {
+        guard let passData = password.data(using: .utf8), !salt.isEmpty else { return nil }
+        let iter = UInt32(max(iterations, 1000))
+        var out = Data(count: keyLength)
+        let status = out.withUnsafeMutableBytes { outBytes -> CCCryptorStatus in
+            guard let outPtr = outBytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return kCCMemoryFailure
+            }
+            return salt.withUnsafeBytes { saltBytes in
+                guard let saltPtr = saltBytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return kCCMemoryFailure
+                }
+                return passData.withUnsafeBytes { passBytes in
+                    let passPtr = passBytes.baseAddress?.assumingMemoryBound(to: Int8.self)
+                    return CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passPtr,
+                        passData.count,
+                        saltPtr,
+                        salt.count,
+                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                        iter,
+                        outPtr,
+                        keyLength
+                    )
+                }
+            }
+        }
+        return status == kCCSuccess ? out : nil
+    }
+
+    private func decrypt3105Payload(pkg: PendingEncrypted3105Package, password: String) throws -> Data {
+        guard !password.isEmpty else {
+            throw NSError(
+                domain: "zPatch.3105.auth",
+                code: -40,
+                userInfo: [NSLocalizedDescriptionKey: "Mật khẩu trống"]
+            )
+        }
+
+        let iterCount = pkg.kdfIterations > 0 ? pkg.kdfIterations : 100_000
+        let saltToUse = pkg.kdfSalt.isEmpty ? Data("3105PATCH_SALT".utf8) : pkg.kdfSalt
+
+        if let kekData = derivePBKDF2Key(password: password, salt: saltToUse, iterations: iterCount, keyLength: 32) {
+            let kek = SymmetricKey(data: kekData)
+
+            // Kiểm tra keyFingerprint nếu có (SHA256 hex hoặc prefix)
+            if !pkg.keyFingerprint.isEmpty {
+                let digestHex = SHA256.hash(data: kekData).map { String(format: "%02x", $0) }.joined()
+                let fpLower = pkg.keyFingerprint.lowercased()
+                if !digestHex.hasPrefix(fpLower) && !fpLower.hasPrefix(digestHex) {
+                    throw NSError(
+                        domain: "zPatch.3105.auth",
+                        code: -41,
+                        userInfo: [NSLocalizedDescriptionKey: "Sai mật khẩu (fingerprint không khớp)"]
+                    )
+                }
+            }
+
+            // Trường hợp wrappedContentKey là AES-GCM sealedBox (nonce 12B + ciphertext + tag 16B)
+            let contentKeyData: Data
+            if pkg.wrappedContentKey.count >= 28,
+               let sealedWrap = try? AES.GCM.SealedBox(combined: pkg.wrappedContentKey),
+               let openedWrap = try? AES.GCM.open(sealedWrap, using: kek) {
+                contentKeyData = openedWrap
+            } else {
+                contentKeyData = kekData
+            }
+
+            let contentKey = SymmetricKey(data: contentKeyData)
+            if pkg.encryptedPayload.count >= 28,
+               let sealedPayload = try? AES.GCM.SealedBox(combined: pkg.encryptedPayload),
+               let plainPayload = try? AES.GCM.open(sealedPayload, using: contentKey),
+               !plainPayload.isEmpty {
+                return plainPayload
+            }
+        }
+
+        throw NSError(
+            domain: "zPatch.3105.auth",
+            code: -42,
+            userInfo: [NSLocalizedDescriptionKey: "Mật khẩu không đúng hoặc định dạng mã hóa chưa khớp"]
+        )
+    }
+
+    func decryptAndImportEncryptedPackage(
+        _ pkg: PendingEncrypted3105Package,
+        password: String,
+        onLog: ((String) -> Void)? = nil
+    ) -> Result<zPatchEnsBundle, Error> {
+        let decryptedPayload: Data
+        do {
+            decryptedPayload = try decrypt3105Payload(pkg: pkg, password: password)
+        } catch {
+            return .failure(error)
+        }
+
+        let bundle = zPatchEnsBundle(
+            bundleID: pkg.bundleID,
+            appName: pkg.appName,
+            relativeDestPath: pkg.relativeDestPath,
+            containerPath: pkg.containerPath,
+            sourceFileName: pkg.sourceFileName,
+            payloadBase64: decryptedPayload.base64EncodedString(),
+            iconPNGBase64: nil,
+            isEnabled: true,
+            createdDate: Date()
+        )
+
+        return commitDecodedBundle(bundle, onLog: onLog)
+    }
+
+    private func decodeAnyPackage(_ rawData: Data, fallbackName: String, fileName: String) throws -> zPatchEnsBundle {
         let magic3105 = Data("3105PATCH ".utf8)
         if rawData.starts(with: magic3105) {
             let plistData = Data(rawData.dropFirst(magic3105.count))
@@ -848,14 +977,40 @@ extension zPatchStore {
 
             let pkgID = (plist["packageID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let isProtected = (plist["isPasswordProtected"] as? Bool) ?? false
+            let kdfSalt = (plist["kdfSalt"] as? Data) ?? Data()
+            let kdfIterations = (plist["kdfIterations"] as? Int) ?? 0
             let wrappedKey = (plist["wrappedContentKey"] as? Data) ?? Data()
+            let keyFingerprint = (plist["keyFingerprint"] as? String) ?? ""
             let encPayload = (plist["encryptedPayload"] as? Data) ?? Data()
 
+            let bid = (plist["bundleID"] as? String) ?? (plist["bundleId"] as? String) ?? ""
+            let appName = (plist["appName"] as? String) ?? fallbackName
+            let relDest = (plist["relativeDestPath"] as? String) ?? (plist["targetFile"] as? String) ?? "Library/Cookies/Cookies.binarycookies"
+            let container = (plist["containerPath"] as? String) ?? ""
+            let srcName = (plist["sourceFileName"] as? String) ?? "payload.bin"
+
             if isProtected || !wrappedKey.isEmpty {
+                let pending = PendingEncrypted3105Package(
+                    fileName: fileName,
+                    packageID: pkgID,
+                    bundleID: bid,
+                    appName: appName,
+                    containerPath: container,
+                    relativeDestPath: relDest,
+                    sourceFileName: srcName,
+                    kdfSalt: kdfSalt,
+                    kdfIterations: kdfIterations,
+                    wrappedContentKey: wrappedKey,
+                    keyFingerprint: keyFingerprint,
+                    encryptedPayload: encPayload
+                )
                 throw NSError(
-                    domain: "zPatch.3105",
+                    domain: "zPatch.3105.passwordRequired",
                     code: -32,
-                    userInfo: [NSLocalizedDescriptionKey: "Gói .3105 (\(pkgID.isEmpty ? fallbackName : pkgID)) đang có khóa mã hóa và chưa có khóa/thuật toán giải mã."]
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Gói .3105 có mật khẩu bảo vệ.",
+                        "pendingPackage": pending
+                    ]
                 )
             }
 
@@ -866,12 +1021,6 @@ extension zPatchStore {
                     userInfo: [NSLocalizedDescriptionKey: "Gói .3105 không có dữ liệu payload."]
                 )
             }
-
-            let bid = (plist["bundleID"] as? String) ?? (plist["bundleId"] as? String) ?? ""
-            let appName = (plist["appName"] as? String) ?? fallbackName
-            let relDest = (plist["relativeDestPath"] as? String) ?? (plist["targetFile"] as? String) ?? "Library/Cookies/Cookies.binarycookies"
-            let container = (plist["containerPath"] as? String) ?? ""
-            let srcName = (plist["sourceFileName"] as? String) ?? "payload.bin"
 
             return zPatchEnsBundle(
                 bundleID: bid,
@@ -921,32 +1070,10 @@ extension zPatchStore {
         }
     }
 
-    @discardableResult
-    func importPackageAndApplyNow(
-        from fileURL: URL,
-        preferredFormat: String = "ens",
+    private func commitDecodedBundle(
+        _ decoded: zPatchEnsBundle,
         onLog: ((String) -> Void)? = nil
     ) -> Result<zPatchEnsBundle, Error> {
-        let accessing = fileURL.startAccessingSecurityScopedResource()
-        defer {
-            if accessing { fileURL.stopAccessingSecurityScopedResource() }
-        }
-
-        let data: Data
-        do {
-            data = try Data(contentsOf: fileURL)
-        } catch {
-            return .failure(error)
-        }
-
-        let decoded: zPatchEnsBundle
-        do {
-            let fallbackName = fileURL.deletingPathExtension().lastPathComponent
-            decoded = try decodeAnyPackage(data, fallbackName: fallbackName)
-        } catch {
-            return .failure(error)
-        }
-
         let cleanBID = zPatchItem.normalizedBundleID(decoded.bundleID)
         guard !cleanBID.isEmpty else {
             return .failure(NSError(
@@ -1025,6 +1152,35 @@ extension zPatchStore {
         }
 
         return .success(decoded)
+    }
+
+    @discardableResult
+    func importPackageAndApplyNow(
+        from fileURL: URL,
+        preferredFormat: String = "ens",
+        onLog: ((String) -> Void)? = nil
+    ) -> Result<zPatchEnsBundle, Error> {
+        let accessing = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessing { fileURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            return .failure(error)
+        }
+
+        let decoded: zPatchEnsBundle
+        do {
+            let fallbackName = fileURL.deletingPathExtension().lastPathComponent
+            decoded = try decodeAnyPackage(data, fallbackName: fallbackName, fileName: fileURL.lastPathComponent)
+        } catch {
+            return .failure(error)
+        }
+
+        return commitDecodedBundle(decoded, onLog: onLog)
     }
 
     @discardableResult

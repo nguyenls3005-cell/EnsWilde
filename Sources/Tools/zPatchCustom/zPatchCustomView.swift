@@ -18,6 +18,12 @@ struct zPatchCustomView: View {
     @State private var pendingImportFormat: String = "ens"
     @State private var exportingTarget: (patch: zPatchItem, appName: String, icon: UIImage?)? = nil
 
+    // Trạng thái nhập mật khẩu cho gói .3105 có khóa
+    @State private var showPasswordSheet = false
+    @State private var passwordInput: String = ""
+    @State private var passwordErrorText: String? = nil
+    @State private var pendingEncryptedPackage: PendingEncrypted3105Package? = nil
+
     @State private var selectedAppName: String = ""
     @State private var selectedAppIcon: UIImage? = nil
 
@@ -88,7 +94,7 @@ struct zPatchCustomView: View {
             }
 
             Section(header: Text(L("section_info"))) {
-                Text("Bật/tắt Enable Tweak rồi bấm Save Change để lưu. Import Patch (.3105 / .ens) sẽ áp dụng ngay; hoặc tự chuyển qua tab Apply để áp dụng danh sách.")
+                Text("Bật/tắt Enable Tweak rồi bấm Save Change để lưu. Import Patch (.3105 / .ens) sẽ áp dụng ngay; gói .3105 có mật khẩu sẽ mở ô nhập mật khẩu trước khi vào.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -116,6 +122,9 @@ struct zPatchCustomView: View {
                     showErrorAlert = true
                 }
             )
+        }
+        .sheet(isPresented: $showPasswordSheet) {
+            passwordPromptSheet
         }
         .confirmationDialog("Chọn định dạng Import Patch", isPresented: $showImportChoiceDialog, titleVisibility: .visible) {
             Button("Import .3105") {
@@ -153,6 +162,90 @@ struct zPatchCustomView: View {
         } message: {
             Text(errorMessage)
         }
+    }
+
+    private var passwordPromptSheet: some View {
+        NavigationStack {
+            Form {
+                Section(
+                    header: Text("Gói .3105 có mật khẩu"),
+                    footer: Text("Nhập mật khẩu của gói \(pendingEncryptedPackage?.fileName ?? ".3105") để giải mã và nạp vào zPatch.")
+                ) {
+                    SecureField("Nhập mật khẩu", text: $passwordInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    if let passwordErrorText, !passwordErrorText.isEmpty {
+                        Text(passwordErrorText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section {
+                    Button("Xác nhận & Giải mã") {
+                        submitPasswordForEncryptedPackage()
+                    }
+                    .disabled(passwordInput.isEmpty)
+                }
+            }
+            .navigationTitle("Nhập mật khẩu .3105")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") {
+                        showPasswordSheet = false
+                        pendingEncryptedPackage = nil
+                        passwordInput = ""
+                        passwordErrorText = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func submitPasswordForEncryptedPackage() {
+        guard let pkg = pendingEncryptedPackage else { return }
+        let entered = passwordInput
+
+        GLOBAL_LOG.beginNewSession(header: "=== Giải mã .3105 ===")
+        GLOBAL_LOG.step("Đang kiểm tra mật khẩu cho \(pkg.fileName)...")
+
+        switch patchStore.decryptAndImportEncryptedPackage(pkg, password: entered, onLog: { line in
+            GLOBAL_LOG.step(line)
+        }) {
+        case .success(let bundle):
+            showPasswordSheet = false
+            pendingEncryptedPackage = nil
+            passwordInput = ""
+            passwordErrorText = nil
+            finishSuccessfulImport(bundle: bundle, formatLabel: ".3105", sourceFileName: pkg.fileName)
+        case .failure(let err):
+            let msg = "Mật khẩu không đúng hoặc không giải mã được (\(err.localizedDescription))."
+            passwordErrorText = msg
+            GLOBAL_LOG.error("Mật khẩu sai hoặc giải mã thất bại")
+            GLOBAL_LOG.error("Chi tiết lỗi: \(err.localizedDescription)")
+        }
+    }
+
+    private func finishSuccessfulImport(bundle: zPatchEnsBundle, formatLabel: String, sourceFileName: String) {
+        let cleanBundle = zPatchItem.normalizedBundleID(bundle.bundleID)
+        let resolvedName = bundle.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (cleanBundle.isEmpty ? (sourceFileName as NSString).deletingPathExtension : (cleanBundle.split(separator: ".").last.map(String.init) ?? cleanBundle))
+            : bundle.appName
+
+        if !cleanBundle.isEmpty {
+            patchStore.registerAppMeta(bundleID: cleanBundle, appName: resolvedName, icon: nil)
+        }
+
+        draftEnabled = patchStore.isTweakEnabled
+        patchStore.reloadFromStorage()
+
+        let msg = "Đã import & chạy ngay \(formatLabel) cho \(resolvedName) (\(cleanBundle.isEmpty ? "Chưa rõ Bundle ID" : cleanBundle))."
+        isBusy = false
+        popupMessage = msg
+        GLOBAL_LOG.success(msg)
+        showSavedPopup = true
     }
 
     private func sanitizeRelativeDest(_ raw: String) -> String {
@@ -225,24 +318,19 @@ struct zPatchCustomView: View {
             GLOBAL_LOG.step(line)
         }) {
         case .success(let bundle):
-            let cleanBundle = zPatchItem.normalizedBundleID(bundle.bundleID)
-            let resolvedName = bundle.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? (cleanBundle.isEmpty ? url.deletingPathExtension().lastPathComponent : (cleanBundle.split(separator: ".").last.map(String.init) ?? cleanBundle))
-                : bundle.appName
-
-            if !cleanBundle.isEmpty {
-                patchStore.registerAppMeta(bundleID: cleanBundle, appName: resolvedName, icon: nil)
+            finishSuccessfulImport(bundle: bundle, formatLabel: formatLabel, sourceFileName: url.lastPathComponent)
+        case .failure(let err):
+            if let nsErr = err as NSError?,
+               nsErr.domain == "zPatch.3105.passwordRequired",
+               let pending = nsErr.userInfo["pendingPackage"] as? PendingEncrypted3105Package {
+                isBusy = false
+                pendingEncryptedPackage = pending
+                passwordInput = ""
+                passwordErrorText = nil
+                showPasswordSheet = true
+                return
             }
 
-            draftEnabled = patchStore.isTweakEnabled
-            patchStore.reloadFromStorage()
-
-            let msg = "Đã import & chạy ngay \(formatLabel) cho \(resolvedName) (\(cleanBundle.isEmpty ? "Chưa rõ Bundle ID" : cleanBundle))."
-            isBusy = false
-            popupMessage = msg
-            GLOBAL_LOG.success(msg)
-            showSavedPopup = true
-        case .failure(let err):
             let detail = err.localizedDescription
             isBusy = false
             errorMessage = "Chạy không thành công do: \(detail). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
