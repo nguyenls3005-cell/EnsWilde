@@ -11,18 +11,7 @@ struct zPatchCustomView: View {
 
     @State private var showAddSheet = false
     @State private var showAppPicker = false
-    @State private var showPackagePicker = false
-    @State private var showImportChoiceDialog = false
-    @State private var showExportChoiceDialog = false
-
-    @State private var pendingImportFormat: String = "ens"
-    @State private var exportingTarget: (patch: zPatchItem, appName: String, icon: UIImage?)? = nil
-
-    // Trạng thái nhập mật khẩu cho gói .3105 có khóa
-    @State private var showPasswordSheet = false
-    @State private var passwordInput: String = ""
-    @State private var passwordErrorText: String? = nil
-    @State private var pendingEncryptedPackage: PendingEncrypted3105Package? = nil
+    @State private var showEnsPicker = false
 
     @State private var selectedAppName: String = ""
     @State private var selectedAppIcon: UIImage? = nil
@@ -65,11 +54,11 @@ struct zPatchCustomView: View {
                     Spacer()
 
                     Button {
-                        showImportChoiceDialog = true
+                        showEnsPicker = true
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "square.and.arrow.down")
-                            Text("Import Patch")
+                            Text("Import .ens")
                                 .font(.caption.weight(.semibold))
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -94,7 +83,7 @@ struct zPatchCustomView: View {
             }
 
             Section(header: Text(L("section_info"))) {
-                Text("Bật/tắt Enable Tweak rồi bấm Save Change để lưu. Import Patch (.3105 / .ens) sẽ áp dụng ngay; gói .3105 có mật khẩu sẽ mở ô nhập mật khẩu trước khi vào.")
+                Text("Bật/tắt Enable Tweak rồi bấm Save Change để lưu. Import .ens sẽ áp dụng ngay; hoặc tự chuyển qua tab Apply để áp dụng danh sách.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -109,46 +98,19 @@ struct zPatchCustomView: View {
         .sheet(isPresented: $showAddSheet) {
             addPatchSheet
         }
-        .sheet(isPresented: $showPackagePicker) {
+        .sheet(isPresented: $showEnsPicker) {
             zPatchDocumentPicker(
                 onPick: { url in
-                    handleImportedPackage(url, expectedFormat: pendingImportFormat)
+                    handleImportedEns(url)
                 },
                 onError: { msg in
-                    GLOBAL_LOG.beginNewSession(header: "=== Import Patch ===")
+                    GLOBAL_LOG.beginNewSession(header: "=== Import .ens ===")
                     GLOBAL_LOG.error("Chạy không thành công")
                     GLOBAL_LOG.error("Chi tiết lỗi: \(msg)")
                     errorMessage = "Chạy không thành công do: \(msg). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
                     showErrorAlert = true
                 }
             )
-        }
-        .sheet(isPresented: $showPasswordSheet) {
-            passwordPromptSheet
-        }
-        .confirmationDialog("Chọn định dạng Import Patch", isPresented: $showImportChoiceDialog, titleVisibility: .visible) {
-            Button("Import .3105") {
-                pendingImportFormat = "3105"
-                showPackagePicker = true
-            }
-            Button("Import .ens") {
-                pendingImportFormat = "ens"
-                showPackagePicker = true
-            }
-            Button("Hủy", role: .cancel) {}
-        }
-        .confirmationDialog("Chọn định dạng Export Patch", isPresented: $showExportChoiceDialog, titleVisibility: .visible) {
-            Button("Export .3105") {
-                if let target = exportingTarget {
-                    triggerExport3105(for: target.patch, appName: target.appName, icon: target.icon)
-                }
-            }
-            Button("Export .ens") {
-                if let target = exportingTarget {
-                    triggerExportEns(for: target.patch, appName: target.appName, icon: target.icon)
-                }
-            }
-            Button("Hủy", role: .cancel) {}
         }
         .alert("Thông báo", isPresented: $showSavedPopup) {
             Button("OK", role: .cancel) {
@@ -162,90 +124,6 @@ struct zPatchCustomView: View {
         } message: {
             Text(errorMessage)
         }
-    }
-
-    private var passwordPromptSheet: some View {
-        NavigationStack {
-            Form {
-                Section(
-                    header: Text("Gói .3105 có mật khẩu"),
-                    footer: Text("Nhập mật khẩu của gói \(pendingEncryptedPackage?.fileName ?? ".3105") để giải mã và nạp vào zPatch.")
-                ) {
-                    SecureField("Nhập mật khẩu", text: $passwordInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    if let passwordErrorText, !passwordErrorText.isEmpty {
-                        Text(passwordErrorText)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                Section {
-                    Button("Xác nhận & Giải mã") {
-                        submitPasswordForEncryptedPackage()
-                    }
-                    .disabled(passwordInput.isEmpty)
-                }
-            }
-            .navigationTitle("Nhập mật khẩu .3105")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Hủy") {
-                        showPasswordSheet = false
-                        pendingEncryptedPackage = nil
-                        passwordInput = ""
-                        passwordErrorText = nil
-                    }
-                }
-            }
-        }
-    }
-
-    private func submitPasswordForEncryptedPackage() {
-        guard let pkg = pendingEncryptedPackage else { return }
-        let entered = passwordInput
-
-        GLOBAL_LOG.beginNewSession(header: "=== Giải mã .3105 ===")
-        GLOBAL_LOG.step("Đang kiểm tra mật khẩu cho \(pkg.fileName)...")
-
-        switch patchStore.decryptAndImportEncryptedPackage(pkg, password: entered, onLog: { line in
-            GLOBAL_LOG.step(line)
-        }) {
-        case .success(let bundle):
-            showPasswordSheet = false
-            pendingEncryptedPackage = nil
-            passwordInput = ""
-            passwordErrorText = nil
-            finishSuccessfulImport(bundle: bundle, formatLabel: ".3105", sourceFileName: pkg.fileName)
-        case .failure(let err):
-            let msg = "Mật khẩu không đúng hoặc không giải mã được (\(err.localizedDescription))."
-            passwordErrorText = msg
-            GLOBAL_LOG.error("Mật khẩu sai hoặc giải mã thất bại")
-            GLOBAL_LOG.error("Chi tiết lỗi: \(err.localizedDescription)")
-        }
-    }
-
-    private func finishSuccessfulImport(bundle: zPatchEnsBundle, formatLabel: String, sourceFileName: String) {
-        let cleanBundle = zPatchItem.normalizedBundleID(bundle.bundleID)
-        let resolvedName = bundle.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? (cleanBundle.isEmpty ? (sourceFileName as NSString).deletingPathExtension : (cleanBundle.split(separator: ".").last.map(String.init) ?? cleanBundle))
-            : bundle.appName
-
-        if !cleanBundle.isEmpty {
-            patchStore.registerAppMeta(bundleID: cleanBundle, appName: resolvedName, icon: nil)
-        }
-
-        draftEnabled = patchStore.isTweakEnabled
-        patchStore.reloadFromStorage()
-
-        let msg = "Đã import & chạy ngay \(formatLabel) cho \(resolvedName) (\(cleanBundle.isEmpty ? "Chưa rõ Bundle ID" : cleanBundle))."
-        isBusy = false
-        popupMessage = msg
-        GLOBAL_LOG.success(msg)
-        showSavedPopup = true
     }
 
     private func sanitizeRelativeDest(_ raw: String) -> String {
@@ -299,13 +177,11 @@ struct zPatchCustomView: View {
         showSavedPopup = true
     }
 
-    private func handleImportedPackage(_ url: URL, expectedFormat: String) {
+    private func handleImportedEns(_ url: URL) {
         guard !isBusy else { return }
         isBusy = true
-        let ext = url.pathExtension.lowercased()
-        let formatLabel = (ext == "3105" || expectedFormat == "3105") ? ".3105" : ".ens"
-        GLOBAL_LOG.beginNewSession(header: "=== Import \(formatLabel) ===")
-        GLOBAL_LOG.step("Đang import gói \(formatLabel): \(url.lastPathComponent)...")
+        GLOBAL_LOG.beginNewSession(header: "=== Import .ens ===")
+        GLOBAL_LOG.step("Đang import gói .ens: \(url.lastPathComponent)...")
 
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
@@ -314,23 +190,26 @@ struct zPatchCustomView: View {
             }
         }
 
-        switch patchStore.importPackageAndApplyNow(from: url, preferredFormat: expectedFormat, onLog: { line in
-            GLOBAL_LOG.step(line)
-        }) {
+        switch patchStore.importEnsAndApplyNow(from: url) {
         case .success(let bundle):
-            finishSuccessfulImport(bundle: bundle, formatLabel: formatLabel, sourceFileName: url.lastPathComponent)
-        case .failure(let err):
-            if let nsErr = err as NSError?,
-               nsErr.domain == "zPatch.3105.passwordRequired",
-               let pending = nsErr.userInfo["pendingPackage"] as? PendingEncrypted3105Package {
-                isBusy = false
-                pendingEncryptedPackage = pending
-                passwordInput = ""
-                passwordErrorText = nil
-                showPasswordSheet = true
-                return
+            let cleanBundle = zPatchItem.normalizedBundleID(bundle.bundleID)
+            let resolvedName = bundle.appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (cleanBundle.isEmpty ? url.deletingPathExtension().lastPathComponent : (cleanBundle.split(separator: ".").last.map(String.init) ?? cleanBundle))
+                : bundle.appName
+
+            if !cleanBundle.isEmpty {
+                patchStore.registerAppMeta(bundleID: cleanBundle, appName: resolvedName, icon: nil)
             }
 
+            draftEnabled = patchStore.isTweakEnabled
+            patchStore.reloadFromStorage()
+
+            let msg = "Đã import & chạy ngay .ens cho \(resolvedName) (\(cleanBundle.isEmpty ? "Chưa rõ Bundle ID" : cleanBundle))."
+            isBusy = false
+            popupMessage = msg
+            GLOBAL_LOG.success(msg)
+            showSavedPopup = true
+        case .failure(let err):
             let detail = err.localizedDescription
             isBusy = false
             errorMessage = "Chạy không thành công do: \(detail). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
@@ -416,12 +295,11 @@ struct zPatchCustomView: View {
                 .disabled(isBusy)
 
                 Button {
-                    exportingTarget = (patch: patch, appName: meta.name, icon: meta.icon)
-                    showExportChoiceDialog = true
+                    triggerExport(for: patch, appName: meta.name, icon: meta.icon)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.arrow.up")
-                        Text("Export Patch")
+                        Text("Export .ens")
                     }
                     .font(.caption.weight(.medium))
                     .fixedSize(horizontal: true, vertical: false)
@@ -459,7 +337,7 @@ struct zPatchCustomView: View {
         .padding(.vertical, 6)
     }
 
-    private func triggerExportEns(for patch: zPatchItem, appName: String, icon: UIImage?) {
+    private func triggerExport(for patch: zPatchItem, appName: String, icon: UIImage?) {
         GLOBAL_LOG.beginNewSession(header: "=== Export .ens ===")
         GLOBAL_LOG.step("Đang xuất file .ens cho \(patch.bundleID)...")
         Task.detached(priority: .userInitiated) {
@@ -476,34 +354,6 @@ struct zPatchCustomView: View {
                         return
                     }
                     GLOBAL_LOG.success("Đã xuất file .ens: \(url.lastPathComponent)")
-                    presentActivityVC(for: url)
-                case .failure(let err):
-                    GLOBAL_LOG.error("Chạy không thành công")
-                    GLOBAL_LOG.error("Chi tiết lỗi: \(err.localizedDescription)")
-                    errorMessage = "Chạy không thành công do: \(err.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
-                    showErrorAlert = true
-                }
-            }
-        }
-    }
-
-    private func triggerExport3105(for patch: zPatchItem, appName: String, icon: UIImage?) {
-        GLOBAL_LOG.beginNewSession(header: "=== Export .3105 ===")
-        GLOBAL_LOG.step("Đang xuất file .3105 cho \(patch.bundleID)...")
-        Task.detached(priority: .userInitiated) {
-            let result = zPatchStore.shared.export3105File(for: patch, appName: appName, icon: icon)
-            await MainActor.run {
-                switch result {
-                case .success(let url):
-                    guard FileManager.default.fileExists(atPath: url.path) else {
-                        let msg = "Không tìm thấy file .3105 vừa xuất."
-                        GLOBAL_LOG.error("Chạy không thành công")
-                        GLOBAL_LOG.error("Chi tiết lỗi: \(msg)")
-                        errorMessage = "Chạy không thành công do: \(msg). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
-                        showErrorAlert = true
-                        return
-                    }
-                    GLOBAL_LOG.success("Đã xuất file .3105: \(url.lastPathComponent)")
                     presentActivityVC(for: url)
                 case .failure(let err):
                     GLOBAL_LOG.error("Chạy không thành công")

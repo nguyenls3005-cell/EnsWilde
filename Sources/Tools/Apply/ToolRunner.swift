@@ -7,14 +7,14 @@ import AirliftFFI
 
 private enum RunnerFileError: LocalizedError {
     case unreadableFile(String, Int32)
-    case emptyOrInvalidPackage(String)
+    case emptyOrInvalidEns(String)
 
     var errorDescription: String? {
         switch self {
         case .unreadableFile(let path, let code):
             return "Không đọc được file \(path) (errno: \(code))"
-        case .emptyOrInvalidPackage(let reason):
-            return "File gói không hợp lệ hoặc rỗng: \(reason)"
+        case .emptyOrInvalidEns(let reason):
+            return "File .ens không hợp lệ hoặc rỗng: \(reason)"
         }
     }
 }
@@ -112,37 +112,10 @@ private enum RunnerSandboxHelper {
         throw RunnerFileError.unreadableFile(rawPath, lastErrno)
     }
 
-    static func extractPackagePayload(from pkgURL: URL) throws -> (payloadData: Data, bundleID: String?, relativeDestPath: String?) {
-        let rawData = try readData(at: pkgURL.path)
+    static func extractEnsPayload(from ensURL: URL) throws -> (payloadData: Data, bundleID: String?, relativeDestPath: String?) {
+        let rawData = try readData(at: ensURL.path)
         guard !rawData.isEmpty else {
-            throw RunnerFileError.emptyOrInvalidPackage("Dữ liệu 0 byte")
-        }
-
-        let magic3105 = Data("3105PATCH ".utf8)
-        if rawData.starts(with: magic3105) {
-            let plistData = Data(rawData.dropFirst(magic3105.count))
-            guard let plist = try? PropertyListSerialization.propertyList(
-                from: plistData,
-                options: [],
-                format: nil
-            ) as? [String: Any] else {
-                throw RunnerFileError.emptyOrInvalidPackage("Không đọc được bplist trong gói .3105")
-            }
-
-            let pkgID = (plist["packageID"] as? String) ?? "unknown"
-            let isProtected = (plist["isPasswordProtected"] as? Bool) ?? false
-            let wrappedKey = (plist["wrappedContentKey"] as? Data) ?? Data()
-            if isProtected || !wrappedKey.isEmpty {
-                throw RunnerFileError.emptyOrInvalidPackage("Gói .3105 (\(pkgID)) được mã hóa khóa và cần khóa giải mã riêng")
-            }
-
-            guard let payload = plist["encryptedPayload"] as? Data, !payload.isEmpty else {
-                throw RunnerFileError.emptyOrInvalidPackage("Gói .3105 (\(pkgID)) không có dữ liệu payload")
-            }
-
-            let bid = (plist["bundleID"] as? String) ?? (plist["bundleId"] as? String)
-            let rel = (plist["relativeDestPath"] as? String) ?? (plist["targetFile"] as? String)
-            return (payload, bid, rel)
+            throw RunnerFileError.emptyOrInvalidEns("Dữ liệu 0 byte")
         }
 
         if let jsonObj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
@@ -154,15 +127,15 @@ private enum RunnerSandboxHelper {
             return (decodedPayload, bid, rel)
         }
 
-        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("pkg_read_\(UUID().uuidString)", isDirectory: true)
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ens_read_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let copiedPkg = tempRoot.appendingPathComponent(pkgURL.lastPathComponent.isEmpty ? "package.ens" : pkgURL.lastPathComponent)
-        try rawData.write(to: copiedPkg)
+        let copiedEns = tempRoot.appendingPathComponent(ensURL.lastPathComponent.isEmpty ? "package.ens" : ensURL.lastPathComponent)
+        try rawData.write(to: copiedEns)
 
         let unzipDir = tempRoot.appendingPathComponent("unzipped", isDirectory: true)
-        if (try? FileManager.default.unzipItem(at: copiedPkg, to: unzipDir)) != nil {
+        if (try? FileManager.default.unzipItem(at: copiedEns, to: unzipDir)) != nil {
             var detectedBundleID: String?
             var detectedRelPath: String?
             var payloadCandidate: URL?
@@ -402,10 +375,9 @@ class ToolRunner: ObservableObject {
                 )
             }
 
-            let ext = URL(fileURLWithPath: patch.sourcePath).pathExtension.lowercased()
             let sourceData: Data
-            if ext == "ens" || ext == "3105" {
-                let extracted = try RunnerSandboxHelper.extractPackagePayload(from: URL(fileURLWithPath: patch.sourcePath))
+            if URL(fileURLWithPath: patch.sourcePath).pathExtension.lowercased() == "ens" {
+                let extracted = try RunnerSandboxHelper.extractEnsPayload(from: URL(fileURLWithPath: patch.sourcePath))
                 sourceData = extracted.payloadData
             } else {
                 sourceData = try RunnerSandboxHelper.readData(at: patch.sourcePath)
