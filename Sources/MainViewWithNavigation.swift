@@ -211,7 +211,7 @@ struct ApplyTabView: View {
         .alert("Chạy không thành công", isPresented: $showErrorAlert) {
             Button(L("alert_ok"), role: .cancel) { }
         } message: {
-            Text("Chạy không thành công do: \(lastError ?? L("msg_error_unknown")). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram.")
+            Text("Chạy không thành công do: \(lastError ?? L("msg_error_unknown")). Hãy qua Cài đặt -> Chạy thử nghiệm / Worse Query và sao chép log rồi gửi lên nhóm Telegram.")
         }
     }
 

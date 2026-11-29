@@ -480,7 +480,11 @@ struct zPatchCustomView: View {
                 }
             }
             .sheet(isPresented: $showAppPicker) {
-                AppPickerScannerView(selectedBundleID: $newBundleID) { picked in
+                AppPickerScannerView(
+                    selectedBundleID: $newBundleID,
+                    relativeDestPath: $newRelativeDest,
+                    sourcePath: $newSourcePath
+                ) { picked in
                     selectedAppName = picked.name
                     selectedAppIcon = picked.icon
                     patchStore.registerAppMeta(bundleID: picked.bundleID, appName: picked.name, icon: picked.icon)
