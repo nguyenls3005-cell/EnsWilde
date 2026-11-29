@@ -178,8 +178,7 @@ class ToolRunner: ObservableObject {
         try? await Task.sleep(nanoseconds: stepDelayNs)
     }
 
-    /// Chuẩn hóa đường dẫn tương đối để loại bỏ lặp thư mục (vd: Library/Cookies/Library/Cookies/...)
-    static func normalizeRelativePath(_ raw: String) -> String {
+    nonisolated static func normalizeRelativePath(_ raw: String) -> String {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while cleaned.hasPrefix("/") {
             cleaned.removeFirst()
@@ -206,8 +205,7 @@ class ToolRunner: ObservableObject {
         return result.joined(separator: "/")
     }
 
-    /// Chuẩn hóa đường dẫn tuyệt đối đầy đủ nếu bị ghép lặp đuôi
-    static func normalizeFullDestinationPath(_ fullPath: String) -> String {
+    nonisolated static func normalizeFullDestinationPath(_ fullPath: String) -> String {
         let std = (fullPath as NSString).standardizingPath
         let parts = std.components(separatedBy: "/")
         var result: [String] = []

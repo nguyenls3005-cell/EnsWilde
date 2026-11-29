@@ -69,7 +69,7 @@ struct RepoTagGroup: Identifiable, Hashable {
 }
 
 @MainActor
-class ThemeStoreManager: ObservableObject {
+class ThemeStoreModel: ObservableObject {
     @Published var repositories: [ThemeRepository] = []
     @Published var remoteThemes: [RemoteTheme] = []
     @Published var repoDescription: String = ""
@@ -298,7 +298,11 @@ class ThemeStoreManager: ObservableObject {
         errorMessage = nil
         remoteThemes = []
         repoDescription = ""
-        repoHeaderIconURL = repo.iconURL
+        if let iconStr = repo.iconURL, !iconStr.isEmpty {
+            repoHeaderIconURL = URL(string: iconStr)
+        } else {
+            repoHeaderIconURL = nil
+        }
         selectedRepository = repo
 
         guard let url = repo.jsonURL else { isLoading = false; return }
@@ -479,7 +483,7 @@ class ThemeStoreManager: ObservableObject {
             try? FileManager.default.removeItem(at: folder)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
-            let detected = ThemeStoreManager.detectSizeFromZIPStatic(at: sourceURL)
+            let detected = ThemeStoreModel.detectSizeFromZIPStatic(at: sourceURL)
 
             do {
                 try FileManager.default.unzipItem(at: sourceURL, to: folder)

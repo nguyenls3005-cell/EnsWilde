@@ -250,6 +250,18 @@ struct AppPickerScannerView: View {
         self.onSavePatch = onSavePatch
     }
 
+    init(
+        selectedBundleID: Binding<String>,
+        relativeDestPath: Binding<String> = .constant(""),
+        sourcePath: Binding<String> = .constant(""),
+        onSavePatch: (() -> Void)? = nil
+    ) {
+        self._bundleID = selectedBundleID
+        self._relativeDestPath = relativeDestPath
+        self._sourcePath = sourcePath
+        self.onSavePatch = onSavePatch
+    }
+
     private var filteredFiles: [ScannedAppFileEntry] {
         let q = fileSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return scannedFiles }
