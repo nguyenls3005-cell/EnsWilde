@@ -1,5 +1,6 @@
 import SwiftUI
-import Darwin
+import Foundation
+import UIKit
 import AirliftFFI
 
 private struct ScannedAppItem: Identifiable, Hashable {
@@ -7,14 +8,71 @@ private struct ScannedAppItem: Identifiable, Hashable {
     let name: String
     let bundleID: String
     let containerPath: String
+    let icon: UIImage?
     let isContainerUUIDOnly: Bool
 }
 
 private enum InstalledAppScanner {
     private static let fm = FileManager.default
-    private static let primaryRoot = "/var/mobile/Containers/Data/Application"
-    private static let fallbackRoot = "/private/var/mobile/Containers/Data/Application"
+    private static let dataContainerRoots = [
+        "/var/mobile/Containers/Data/Application",
+        "/private/var/mobile/Containers/Data/Application"
+    ]
     private static var sessionCache: [ScannedAppItem]?
+
+    private static func resolveProviderPointer() -> UnsafeMutablePointer<IdeviceProviderHandle>? {
+        if let sym = dlsym(RTLD_DEFAULT, "gIdeviceProvider") ?? dlsym(RTLD_DEFAULT, "ideviceProvider") {
+            let ptr = sym.assumingMemoryBound(to: UnsafeMutablePointer<IdeviceProviderHandle>?.self).pointee
+            if ptr != nil { return ptr }
+        }
+        return nil
+    }
+
+    private static func queryAppListDictionaries() -> [[String: String]] {
+        var dicts: [[String: String]] = []
+        guard let provider = resolveProviderPointer() else { return dicts }
+
+        typealias ListFn = @convention(c) (
+            UnsafeMutablePointer<IdeviceProviderHandle>?,
+            AutoreleasingUnsafeMutablePointer<NSString?>?
+        ) -> NSDictionary?
+
+        let fnNames = ["list_all_apps", "list_installed_apps", "list_hidden_system_apps"]
+        for name in fnNames {
+            guard let sym = dlsym(RTLD_DEFAULT, name) else { continue }
+            let fn = unsafeBitCast(sym, to: ListFn.self)
+            var errStr: NSString?
+            if let rawDict = fn(provider, &errStr) as? [AnyHashable: Any] {
+                var converted: [String: String] = [:]
+                for (k, v) in rawDict {
+                    let bid = String(describing: k).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let appName = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !bid.isEmpty {
+                        converted[bid] = appName
+                    }
+                }
+                if !converted.isEmpty {
+                    dicts.append(converted)
+                }
+            }
+        }
+        return dicts
+    }
+
+    private static func queryAppIcon(bundleID: String) -> UIImage? {
+        guard let provider = resolveProviderPointer(),
+              let sym = dlsym(RTLD_DEFAULT, "getAppIcon") else { return nil }
+
+        typealias IconFn = @convention(c) (
+            UnsafeMutablePointer<IdeviceProviderHandle>?,
+            NSString?,
+            AutoreleasingUnsafeMutablePointer<NSString?>?
+        ) -> UIImage?
+
+        let fn = unsafeBitCast(sym, to: IconFn.self)
+        var errStr: NSString?
+        return fn(provider, bundleID as NSString, &errStr)
+    }
 
     private static func extractUUID(from path: String) -> String? {
         for comp in path.components(separatedBy: "/").reversed() {
@@ -44,42 +102,6 @@ private enum InstalledAppScanner {
         return bundleID
     }
 
-    @discardableResult
-    private static func ensureRootAccess(_ root: String) -> Bool {
-        let std = (root as NSString).standardizingPath
-        if fm.isReadableFile(atPath: std) {
-            return true
-        }
-        let (ok, _, _) = wq.grantAccess(path: std, requireWrite: false, allowFsgetpathFallback: true)
-        if ok || fm.isReadableFile(atPath: std) {
-            return true
-        }
-        let (fd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
-            targetFile: std,
-            requireWrite: false,
-            allowRecursiveWq: false
-        )
-        if fd >= 0 {
-            Darwin.close(Int32(truncatingIfNeeded: fd))
-            return true
-        }
-        return false
-    }
-
-    private static func listContainerDirs(forceRefresh: Bool) -> [String] {
-        for root in [primaryRoot, fallbackRoot] {
-            _ = ensureRootAccess(root)
-            var paths = fsHandlers.getDirPaths(root, forceRefresh: forceRefresh)
-            if paths.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root), !names.isEmpty {
-                paths = names.map { (root as NSString).appendingPathComponent($0) }
-            }
-            if !paths.isEmpty {
-                return paths
-            }
-        }
-        return []
-    }
-
     static func scanApps(forceRefresh: Bool = false) -> [ScannedAppItem] {
         if !forceRefresh, let cached = sessionCache, !cached.isEmpty {
             return cached
@@ -87,7 +109,7 @@ private enum InstalledAppScanner {
 
         if forceRefresh {
             CSStoreEngine.shared.invalidateCache()
-            fsHandlers.invalidateCache()
+            clearXattrBIDCache()
         }
 
         let store = zPatchStore.shared
@@ -96,30 +118,69 @@ private enum InstalledAppScanner {
         var byLowerBID: [String: ScannedAppItem] = [:]
         var uuidToRecord: [String: (bid: String, name: String, containerPath: String)] = [:]
 
-        // 1. Nạp từ CSStoreEngine nếu có
+        // 1. Nạp từ applist.h (list_all_apps / list_installed_apps / list_hidden_system_apps)
+        for dict in queryAppListDictionaries() {
+            for (rawBID, rawName) in dict {
+                let cleanBID = zPatchItem.normalizedBundleID(rawBID)
+                guard !cleanBID.isEmpty else { continue }
+                let key = cleanBID.lowercased()
+                let cachedName = store.cachedAppName(for: cleanBID)
+                let displayName = bestAppName(rawName: rawName, bundleID: cleanBID, cachedName: cachedName)
+                let icon = store.cachedAppIcon(for: cleanBID) ?? queryAppIcon(bundleID: cleanBID)
+                let container = CSStoreEngine.shared.lookupAppContainer(forBundleID: cleanBID).1
+                    .map { CSStoreEngine.normalizeVarPath($0) } ?? ""
+
+                byLowerBID[key] = ScannedAppItem(
+                    id: key,
+                    name: displayName,
+                    bundleID: cleanBID,
+                    containerPath: container,
+                    icon: icon,
+                    isContainerUUIDOnly: false
+                )
+
+                if !container.isEmpty, let uuid = extractUUID(from: container) {
+                    uuidToRecord[uuid] = (bid: cleanBID, name: displayName, containerPath: container)
+                }
+            }
+        }
+
+        // 2. Nạp từ CSStoreEngine snapshot
         for rec in CSStoreEngine.shared.allAppRecords() {
             let cleanBID = zPatchItem.normalizedBundleID(rec.bundleID)
             guard !cleanBID.isEmpty else { continue }
-
             let key = cleanBID.lowercased()
             let cachedName = store.cachedAppName(for: cleanBID)
             let displayName = bestAppName(rawName: rec.name, bundleID: cleanBID, cachedName: cachedName)
             let normDataPath = CSStoreEngine.normalizeVarPath(rec.dataContainerPath)
+            let icon = byLowerBID[key]?.icon ?? store.cachedAppIcon(for: cleanBID)
 
-            byLowerBID[key] = ScannedAppItem(
-                id: key,
-                name: displayName,
-                bundleID: cleanBID,
-                containerPath: normDataPath,
-                isContainerUUIDOnly: false
-            )
+            if let existing = byLowerBID[key] {
+                byLowerBID[key] = ScannedAppItem(
+                    id: existing.id,
+                    name: existing.name.isEmpty ? displayName : existing.name,
+                    bundleID: existing.bundleID,
+                    containerPath: existing.containerPath.isEmpty ? normDataPath : existing.containerPath,
+                    icon: icon,
+                    isContainerUUIDOnly: false
+                )
+            } else {
+                byLowerBID[key] = ScannedAppItem(
+                    id: key,
+                    name: displayName,
+                    bundleID: cleanBID,
+                    containerPath: normDataPath,
+                    icon: icon,
+                    isContainerUUIDOnly: false
+                )
+            }
 
             if !normDataPath.isEmpty, let uuid = extractUUID(from: normDataPath) {
                 uuidToRecord[uuid] = (bid: cleanBID, name: displayName, containerPath: normDataPath)
             }
         }
 
-        // 2. Bổ sung từ zPatchStore patches
+        // 3. Bổ sung từ zPatchStore patches
         for patch in store.patches {
             let cleanBID = zPatchItem.normalizedBundleID(patch.bundleID)
             guard !cleanBID.isEmpty else { continue }
@@ -130,6 +191,7 @@ private enum InstalledAppScanner {
                 bundleID: cleanBID,
                 cachedName: store.cachedAppName(for: cleanBID)
             )
+            let icon = byLowerBID[key]?.icon ?? store.cachedAppIcon(for: cleanBID)
 
             if let existing = byLowerBID[key] {
                 if existing.containerPath.isEmpty && !normCachedPath.isEmpty {
@@ -138,6 +200,7 @@ private enum InstalledAppScanner {
                         name: existing.name,
                         bundleID: existing.bundleID,
                         containerPath: normCachedPath,
+                        icon: icon,
                         isContainerUUIDOnly: false
                     )
                 }
@@ -147,6 +210,7 @@ private enum InstalledAppScanner {
                     name: displayName,
                     bundleID: cleanBID,
                     containerPath: normCachedPath,
+                    icon: icon,
                     isContainerUUIDOnly: false
                 )
             }
@@ -158,61 +222,68 @@ private enum InstalledAppScanner {
             }
         }
 
-        // 3. Quét thư mục container qua cơ chế có cấp quyền
-        let rawDirs = listContainerDirs(forceRefresh: forceRefresh)
+        // 4. Quét thư mục /var/mobile/Containers/Data/Application để gắn containerPath và bắt thêm UUID
         var seenUUIDs = Set<String>()
+        for root in dataContainerRoots {
+            guard let entries = try? fm.contentsOfDirectory(atPath: root), !entries.isEmpty else { continue }
+            for entry in entries {
+                let uuid = entry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                guard UUID(uuidString: uuid) != nil, !seenUUIDs.contains(uuid) else { continue }
+                seenUUIDs.insert(uuid)
 
-        for rawPath in rawDirs {
-            let stdPath = CSStoreEngine.normalizeVarPath((rawPath as NSString).standardizingPath)
-            guard let uuid = extractUUID(from: stdPath), !seenUUIDs.contains(uuid) else { continue }
-            seenUUIDs.insert(uuid)
+                let fullContainer = CSStoreEngine.normalizeVarPath((root as NSString).appendingPathComponent(entry))
 
-            if let matched = uuidToRecord[uuid] {
-                let key = matched.bid.lowercased()
-                if let existing = byLowerBID[key], existing.containerPath.isEmpty {
-                    byLowerBID[key] = ScannedAppItem(
-                        id: existing.id,
-                        name: existing.name,
-                        bundleID: existing.bundleID,
-                        containerPath: stdPath,
-                        isContainerUUIDOnly: false
-                    )
-                }
-                continue
-            }
-
-            if let rawXattrBID = getBIDFromXattr(URL(fileURLWithPath: stdPath)) {
-                let cleanBID = zPatchItem.normalizedBundleID(rawXattrBID)
-                if !cleanBID.isEmpty {
-                    let key = cleanBID.lowercased()
-                    let displayName = bestAppName(
-                        rawName: nil,
-                        bundleID: cleanBID,
-                        cachedName: store.cachedAppName(for: cleanBID)
-                    )
-                    if byLowerBID[key] == nil {
+                if let matched = uuidToRecord[uuid] {
+                    let key = matched.bid.lowercased()
+                    if let existing = byLowerBID[key], existing.containerPath.isEmpty {
                         byLowerBID[key] = ScannedAppItem(
-                            id: key,
-                            name: displayName,
-                            bundleID: cleanBID,
-                            containerPath: stdPath,
+                            id: existing.id,
+                            name: existing.name,
+                            bundleID: existing.bundleID,
+                            containerPath: fullContainer,
+                            icon: existing.icon,
                             isContainerUUIDOnly: false
                         )
                     }
                     continue
                 }
-            }
 
-            let uuidKey = "uuid_\(uuid.lowercased())"
-            if byLowerBID[uuidKey] == nil {
-                byLowerBID[uuidKey] = ScannedAppItem(
-                    id: uuidKey,
-                    name: "Container \(uuid.prefix(8))",
-                    bundleID: uuid,
-                    containerPath: stdPath,
-                    isContainerUUIDOnly: true
-                )
+                if let rawXattrBID = getBIDFromXattr(URL(fileURLWithPath: fullContainer)) {
+                    let cleanBID = zPatchItem.normalizedBundleID(rawXattrBID)
+                    if !cleanBID.isEmpty {
+                        let key = cleanBID.lowercased()
+                        let displayName = bestAppName(
+                            rawName: nil,
+                            bundleID: cleanBID,
+                            cachedName: store.cachedAppName(for: cleanBID)
+                        )
+                        if byLowerBID[key] == nil {
+                            byLowerBID[key] = ScannedAppItem(
+                                id: key,
+                                name: displayName,
+                                bundleID: cleanBID,
+                                containerPath: fullContainer,
+                                icon: store.cachedAppIcon(for: cleanBID) ?? queryAppIcon(bundleID: cleanBID),
+                                isContainerUUIDOnly: false
+                            )
+                        }
+                        continue
+                    }
+                }
+
+                let uuidKey = "uuid_\(uuid.lowercased())"
+                if byLowerBID[uuidKey] == nil {
+                    byLowerBID[uuidKey] = ScannedAppItem(
+                        id: uuidKey,
+                        name: "Container \(uuid.prefix(8))",
+                        bundleID: uuid,
+                        containerPath: fullContainer,
+                        icon: nil,
+                        isContainerUUIDOnly: true
+                    )
+                }
             }
+            if !seenUUIDs.isEmpty { break }
         }
 
         let sorted = byLowerBID.values.sorted { lhs, rhs in
@@ -226,9 +297,7 @@ private enum InstalledAppScanner {
             return cmp == .orderedAscending
         }
 
-        if !sorted.isEmpty {
-            sessionCache = sorted
-        }
+        sessionCache = sorted
         return sorted
     }
 }
@@ -301,14 +370,23 @@ struct AppPickerScannerView: View {
                         let isSelected = bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame
                         Button {
                             bundleID = app.bundleID
-                            if !app.isContainerUUIDOnly, !app.containerPath.isEmpty {
-                                zPatchStore.shared.registerContainer(bundleID: app.bundleID, containerPath: app.containerPath)
-                                zPatchStore.shared.registerAppMeta(bundleID: app.bundleID, appName: app.name, icon: nil)
+                            if !app.isContainerUUIDOnly {
+                                if !app.containerPath.isEmpty {
+                                    zPatchStore.shared.registerContainer(bundleID: app.bundleID, containerPath: app.containerPath)
+                                }
+                                zPatchStore.shared.registerAppMeta(bundleID: app.bundleID, appName: app.name, icon: app.icon)
                             }
                             onSelectBundleID?(app.bundleID)
                             dismiss()
                         } label: {
                             HStack(spacing: 12) {
+                                if let icon = app.icon {
+                                    Image(uiImage: icon)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 34, height: 34)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(app.name)
                                         .font(.subheadline.weight(.semibold))
