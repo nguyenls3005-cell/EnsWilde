@@ -2,7 +2,170 @@ import Foundation
 import SwiftUI
 import Combine
 import Darwin
+import ZIPFoundation
 import AirliftFFI
+
+private enum RunnerFileError: LocalizedError {
+    case unreadableFile(String, Int32)
+    case emptyOrInvalidEns(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unreadableFile(let path, let code):
+            return "Không đọc được file \(path) (errno: \(code))"
+        case .emptyOrInvalidEns(let reason):
+            return "File .ens không hợp lệ hoặc rỗng: \(reason)"
+        }
+    }
+}
+
+private enum RunnerSandboxHelper {
+    static func candidatePaths(for rawPath: String) -> [String] {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let std = (trimmed as NSString).standardizingPath
+        var list: [String] = [std]
+
+        if std.hasPrefix("/private/var/") {
+            list.append("/" + String(std.dropFirst("/private/".count)))
+        } else if std.hasPrefix("/var/") {
+            list.append("/private" + std)
+        }
+
+        var unique: [String] = []
+        for p in list where !unique.contains(p) {
+            unique.append(p)
+        }
+        return unique
+    }
+
+    @discardableResult
+    static func grantReadAccess(for path: String) -> String? {
+        for p in candidatePaths(for: path) {
+            let parent = (p as NSString).deletingLastPathComponent
+            if !parent.isEmpty && parent != "/" {
+                _ = wq.grantAccess(path: parent, requireWrite: false, allowFsgetpathFallback: true)
+            }
+            let r = wq.grantAccess(path: p, requireWrite: false, allowFsgetpathFallback: true)
+            if r.0 || FileManager.default.isReadableFile(atPath: p) {
+                return p
+            }
+            let (fd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
+                targetFile: p,
+                requireWrite: false,
+                allowRecursiveWq: true
+            )
+            if fd >= 0 {
+                close(fd)
+                return p
+            }
+        }
+        return candidatePaths(for: path).first
+    }
+
+    static func readData(at rawPath: String) throws -> Data {
+        let grantedPath = grantReadAccess(for: rawPath) ?? rawPath
+        let pathsToTry = candidatePaths(for: grantedPath) + candidatePaths(for: rawPath)
+        var lastErrno: Int32 = EACCES
+
+        for path in pathsToTry {
+            let fd = open(path, O_RDONLY)
+            if fd >= 0 {
+                defer { close(fd) }
+                var st = stat()
+                if fstat(fd, &st) == 0, st.st_size >= 0 {
+                    let total = Int(st.st_size)
+                    if total == 0 {
+                        return Data()
+                    }
+                    var buffer = [UInt8](repeating: 0, count: total)
+                    var offset = 0
+                    while offset < total {
+                        let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                            guard let base = rawBuf.baseAddress else { return -1 }
+                            return Darwin.read(fd, base.advanced(by: offset), total - offset)
+                        }
+                        if n > 0 {
+                            offset += n
+                        } else if n == 0 {
+                            break
+                        } else {
+                            let err = errno
+                            if err == EINTR { continue }
+                            lastErrno = err
+                            break
+                        }
+                    }
+                    if offset == total {
+                        return Data(buffer)
+                    }
+                }
+            } else {
+                lastErrno = errno
+            }
+
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) {
+                return data
+            }
+        }
+
+        throw RunnerFileError.unreadableFile(rawPath, lastErrno)
+    }
+
+    static func extractEnsPayload(from ensURL: URL) throws -> (payloadData: Data, bundleID: String?, relativeDestPath: String?) {
+        let rawData = try readData(at: ensURL.path)
+        guard !rawData.isEmpty else {
+            throw RunnerFileError.emptyOrInvalidEns("Dữ liệu 0 byte")
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ens_read_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let copiedEns = tempRoot.appendingPathComponent(ensURL.lastPathComponent.isEmpty ? "package.ens" : ensURL.lastPathComponent)
+        try rawData.write(to: copiedEns)
+
+        let unzipDir = tempRoot.appendingPathComponent("unzipped", isDirectory: true)
+        if (try? FileManager.default.unzipItem(at: copiedEns, to: unzipDir)) != nil {
+            var detectedBundleID: String?
+            var detectedRelPath: String?
+            var payloadCandidate: URL?
+
+            let enumerator = FileManager.default.enumerator(at: unzipDir, includingPropertiesForKeys: [.isRegularFileKey])
+            while let fileURL = enumerator?.nextObject() as? URL {
+                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+                guard vals?.isRegularFile == true else { continue }
+
+                let lowerName = fileURL.lastPathComponent.lowercased()
+                if lowerName.hasSuffix(".json") || lowerName.hasSuffix(".plist") {
+                    if let metaData = try? Data(contentsOf: fileURL) {
+                        if let json = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any] {
+                            detectedBundleID = detectedBundleID ?? (json["bundleID"] as? String) ?? (json["bundleId"] as? String)
+                            detectedRelPath = detectedRelPath ?? (json["targetFile"] as? String) ?? (json["relativeDestPath"] as? String) ?? (json["destPath"] as? String)
+                        } else if let plist = try? PropertyListSerialization.propertyList(from: metaData, format: nil) as? [String: Any] {
+                            detectedBundleID = detectedBundleID ?? (plist["bundleID"] as? String) ?? (plist["bundleId"] as? String)
+                            detectedRelPath = detectedRelPath ?? (plist["targetFile"] as? String) ?? (plist["relativeDestPath"] as? String) ?? (plist["destPath"] as? String)
+                        }
+                    }
+                    continue
+                }
+
+                if payloadCandidate == nil || lowerName.contains("payload") || lowerName.hasSuffix(".binarycookies") || lowerName.hasSuffix(".plist") {
+                    payloadCandidate = fileURL
+                }
+            }
+
+            if let targetURL = payloadCandidate {
+                let payload = try Data(contentsOf: targetURL)
+                if !payload.isEmpty {
+                    return (payload, detectedBundleID, detectedRelPath)
+                }
+            }
+        }
+
+        return (rawData, nil, nil)
+    }
+}
 
 @MainActor
 class ToolRunner: ObservableObject {
@@ -189,7 +352,7 @@ class ToolRunner: ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey: "[zPatch] Không có file backup để Revert cho \(patch.bundleID)"]
                     )
                 }
-                let backupData = try SandboxFileReader.readData(at: backupPath)
+                let backupData = try RunnerSandboxHelper.readData(at: backupPath)
                 try overwriteFileViaPwrite(data: backupData, destPath: destPath, destDir: destDir)
                 patch.pendingRevert = false
                 store.patches[idx] = patch
@@ -206,7 +369,7 @@ class ToolRunner: ObservableObject {
             }
 
             if !patch.hasInitialBackup {
-                if let origData = try? SandboxFileReader.readData(at: destPath), !origData.isEmpty {
+                if let origData = try? RunnerSandboxHelper.readData(at: destPath), !origData.isEmpty {
                     let backupDir = URL.documentsDirectory.appendingPathComponent("zPatchBackups", isDirectory: true)
                     try? fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
                     let backupURL = backupDir.appendingPathComponent("\(patch.id.uuidString)_backup.bin")
@@ -216,7 +379,14 @@ class ToolRunner: ObservableObject {
                 }
             }
 
-            let sourceData = try SandboxFileReader.readData(at: patch.sourcePath)
+            let sourceData: Data
+            if URL(fileURLWithPath: patch.sourcePath).pathExtension.lowercased() == "ens" {
+                let extracted = try RunnerSandboxHelper.extractEnsPayload(from: URL(fileURLWithPath: patch.sourcePath))
+                sourceData = extracted.payloadData
+            } else {
+                sourceData = try RunnerSandboxHelper.readData(at: patch.sourcePath)
+            }
+
             try overwriteFileViaPwrite(data: sourceData, destPath: destPath, destDir: destDir)
             store.patches[idx] = patch
             onLog("[zPatch] Ghi đè thành công: \(destPath)")
@@ -229,7 +399,6 @@ class ToolRunner: ObservableObject {
     private func resolveContainerPath(for patch: zPatchItem, onLog: @escaping (String) -> Void) -> String {
         let rawInput = patch.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. Đường dẫn đầy đủ
         if rawInput.hasPrefix("/") {
             let norm = Self.normalizeFullDestinationPath(rawInput)
             let comps = norm.components(separatedBy: "/")
@@ -243,12 +412,10 @@ class ToolRunner: ObservableObject {
 
         let bid = zPatchItem.normalizedBundleID(rawInput)
 
-        // 2. UUID container trực tiếp
         if UUID(uuidString: bid) != nil {
             return "/private/var/mobile/Containers/Data/Application/\(bid.uppercased())"
         }
 
-        // 3. Cache đường dẫn đích cũ
         if let cached = patch.cachedDestinationPath, !cached.isEmpty {
             let norm = Self.normalizeFullDestinationPath(cached)
             let comps = norm.components(separatedBy: "/")
@@ -260,14 +427,12 @@ class ToolRunner: ObservableObject {
             }
         }
 
-        // 4. Tra cứu qua CSStoreEngine
         if let rec = CSStoreEngine.shared.allAppRecords().first(where: {
             zPatchItem.normalizedBundleID($0.bundleID).caseInsensitiveCompare(bid) == .orderedSame && !$0.dataContainerPath.isEmpty
         }) {
             return CSStoreEngine.normalizeVarPath(rec.dataContainerPath)
         }
 
-        // 5. Dò trực tiếp trên thư mục Data/Application
         if !bid.isEmpty {
             onLog("[zPatch] Đang dò container cho \(bid)...")
             if let foundPath = findDataContainerByScanningMetadata(targetBundleID: bid, relativeDestPath: patch.relativeDestPath) {
@@ -292,7 +457,7 @@ class ToolRunner: ObservableObject {
         var fallbackByPreferenceMatch: String?
 
         for root in roots {
-            _ = SandboxFileReader.grantReadAccess(for: root)
+            _ = RunnerSandboxHelper.grantReadAccess(for: root)
             var subDirs = fsHandlers.getDirPaths(root, forceRefresh: true)
             if subDirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
                 subDirs = names.map { (root as NSString).appendingPathComponent($0) }
@@ -311,7 +476,7 @@ class ToolRunner: ObservableObject {
                 }
 
                 let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-                if let metaData = try? SandboxFileReader.readData(at: metaPath),
+                if let metaData = try? RunnerSandboxHelper.readData(at: metaPath),
                    let plist = try? PropertyListSerialization.propertyList(from: metaData, options: [], format: nil) as? [String: Any],
                    let mcmBid = plist["MCMMetadataIdentifier"] as? String {
                     let normMcm = zPatchItem.normalizedBundleID(mcmBid)
@@ -321,14 +486,14 @@ class ToolRunner: ObservableObject {
                 }
 
                 let prefPlistPath = (dirPath as NSString).appendingPathComponent("Library/Preferences/\(targetBundleID).plist")
-                if SandboxFileReader.grantReadAccess(for: prefPlistPath) != nil,
-                   (fm.fileExists(atPath: prefPlistPath) || (try? SandboxFileReader.readData(at: prefPlistPath)) != nil) {
+                if RunnerSandboxHelper.grantReadAccess(for: prefPlistPath) != nil,
+                   (fm.fileExists(atPath: prefPlistPath) || (try? RunnerSandboxHelper.readData(at: prefPlistPath)) != nil) {
                     if cleanRel.isEmpty {
                         return dirPath
                     }
                     let probeDest = (dirPath as NSString).appendingPathComponent(cleanRel)
                     let probeDir = (probeDest as NSString).deletingLastPathComponent
-                    _ = SandboxFileReader.grantReadAccess(for: probeDir)
+                    _ = RunnerSandboxHelper.grantReadAccess(for: probeDir)
                     if fm.fileExists(atPath: probeDest) || fm.fileExists(atPath: probeDir) {
                         return dirPath
                     }
