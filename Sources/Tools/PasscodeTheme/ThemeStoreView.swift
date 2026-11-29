@@ -1,6 +1,51 @@
 import SwiftUI
 import UIKit
 
+// MARK: - Màu chủ đạo tuỳ biến
+
+enum StoreAccent {
+    private static let storageKey = "EnsWilde.StoreAccentChoice"
+
+    enum Preset: String, CaseIterable, Identifiable {
+        case coral = "coral"
+        case amber = "amber"
+        case violet = "violet"
+        case mint = "mint"
+        case rose = "rose"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .coral: return "San hô"
+            case .amber: return "Hổ phách"
+            case .violet: return "Tím"
+            case .mint: return "Ngọc"
+            case .rose: return "Hồng"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .coral: return Color(red: 1.00, green: 0.45, blue: 0.42)
+            case .amber: return Color(red: 1.00, green: 0.62, blue: 0.18)
+            case .violet: return Color(red: 0.64, green: 0.48, blue: 1.00)
+            case .mint: return Color(red: 0.22, green: 0.82, blue: 0.64)
+            case .rose: return Color(red: 0.98, green: 0.40, blue: 0.62)
+            }
+        }
+    }
+
+    static func current() -> Preset {
+        let raw = UserDefaults.standard.string(forKey: storageKey) ?? Preset.amber.rawValue
+        return Preset(rawValue: raw) ?? .amber
+    }
+
+    static func save(_ preset: Preset) {
+        UserDefaults.standard.set(preset.rawValue, forKey: storageKey)
+    }
+}
+
 // MARK: - Cache ảnh nhanh
 
 private final class StoreImageCache {
@@ -103,6 +148,7 @@ struct ThemeStoreView: View {
     @StateObject private var storeModel = ThemeStoreModel()
     @ObservedObject var themeStore: PasscodeThemeStore
     @State private var showAddSheet = false
+    @State private var accent: StoreAccent.Preset = StoreAccent.current()
 
     var body: some View {
         NavigationStack {
@@ -111,12 +157,16 @@ struct ThemeStoreView: View {
                     RepoTagOverviewView(
                         title: repo.name,
                         repo: repo,
+                        accentColor: accent.color,
                         themeStore: themeStore,
                         storeModel: storeModel,
                         backAction: { storeModel.backToRepositories() }
                     )
                 } else {
-                    RepositoriesListView(storeModel: storeModel)
+                    RepositoriesListView(
+                        storeModel: storeModel,
+                        accent: $accent
+                    )
                 }
             }
             .navigationTitle(L("theme_store_title"))
@@ -126,8 +176,8 @@ struct ThemeStoreView: View {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button { showAddSheet = true } label: {
                             Image(systemName: "plus")
-                                .font(.system(size: 14, weight: .semibold))
-                                .frame(width: 32, height: 32)
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(width: 28, height: 28)
                                 .background(Color(.secondarySystemGroupedBackground))
                                 .clipShape(Circle())
                         }
@@ -138,6 +188,7 @@ struct ThemeStoreView: View {
                 AddRepoSheet(storeModel: storeModel)
             }
         }
+        .tint(accent.color)
     }
 }
 
@@ -145,6 +196,7 @@ struct ThemeStoreView: View {
 
 struct RepositoriesListView: View {
     @ObservedObject var storeModel: ThemeStoreModel
+    @Binding var accent: StoreAccent.Preset
 
     private var uniqueRepositories: [ThemeRepository] {
         var seen = Set<String>()
@@ -163,28 +215,55 @@ struct RepositoriesListView: View {
             if storeModel.isLoading && storeModel.repositories.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity)
-                    .padding(.top, 70)
+                    .padding(.top, 60)
             } else if uniqueRepositories.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     Image(systemName: "shippingbox")
-                        .font(.system(size: 40))
+                        .font(.system(size: 32))
                         .foregroundStyle(.secondary)
                     Text(L("theme_store_empty"))
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.top, 70)
+                .padding(.top, 60)
             } else {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Text("Màu chủ đạo")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        ForEach(StoreAccent.Preset.allCases) { preset in
+                            Button {
+                                accent = preset
+                                StoreAccent.save(preset)
+                            } label: {
+                                Circle()
+                                    .fill(preset.color)
+                                    .frame(width: 18, height: 18)
+                                    .overlay(
+                                        Circle()
+                                            .stroke(Color.primary, lineWidth: accent == preset ? 1.5 : 0)
+                                            .padding(-2)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
                     Text(L("theme_store_repos"))
-                        .font(.footnote.weight(.semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
 
                     VStack(spacing: 0) {
                         ForEach(Array(uniqueRepositories.enumerated()), id: \.element.id) { index, repo in
-                            RepoRow(repo: repo, storeModel: storeModel)
+                            RepoRow(repo: repo, storeModel: storeModel, accentColor: accent.color)
                                 .contextMenu {
                                     Button(role: .destructive) { storeModel.removeRepo(repo) } label: {
                                         Label(
@@ -196,15 +275,15 @@ struct RepositoriesListView: View {
 
                             if index < uniqueRepositories.count - 1 {
                                 Divider()
-                                    .opacity(0.35)
-                                    .padding(.leading, 68)
+                                    .opacity(0.28)
+                                    .padding(.leading, 56)
                             }
                         }
                     }
                     .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
-                .padding(14)
+                .padding(12)
             }
         }
         .background(Color(.systemGroupedBackground))
@@ -214,29 +293,30 @@ struct RepositoriesListView: View {
 struct RepoRow: View {
     let repo: ThemeRepository
     @ObservedObject var storeModel: ThemeStoreModel
+    let accentColor: Color
     @State private var themeCount: Int?
 
     var body: some View {
         Button {
             Task { await storeModel.fetchThemes(from: repo) }
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 iconView
-                    .frame(width: 44, height: 44)
+                    .frame(width: 34, height: 34)
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(repo.name)
                         .foregroundColor(.primary)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .lineLimit(1)
 
                     if let c = themeCount {
                         Text("\(c) gói")
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundColor(.secondary)
                     } else {
                         Text(L("theme_store_loading"))
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundColor(.secondary)
                     }
                 }
@@ -244,11 +324,11 @@ struct RepoRow: View {
                 Spacer()
 
                 Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -260,7 +340,7 @@ struct RepoRow: View {
         FastCachedAsyncImage(url: resolvedURL) { img in
             img.resizable()
                 .scaledToFill()
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         } placeholder: {
             fallback
         }
@@ -268,11 +348,11 @@ struct RepoRow: View {
 
     private var fallback: some View {
         Image(systemName: "shippingbox.fill")
-            .font(.system(size: 17))
-            .foregroundColor(.accentColor)
-            .frame(width: 44, height: 44)
+            .font(.system(size: 14))
+            .foregroundColor(accentColor)
+            .frame(width: 34, height: 34)
             .background(Color(.tertiarySystemFill))
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     private func fetchCount() async {
@@ -294,6 +374,7 @@ struct RepoRow: View {
 struct RepoTagOverviewView: View {
     let title: String
     let repo: ThemeRepository
+    let accentColor: Color
     @ObservedObject var themeStore: PasscodeThemeStore
     @ObservedObject var storeModel: ThemeStoreModel
     let backAction: () -> Void
@@ -315,14 +396,14 @@ struct RepoTagOverviewView: View {
             if storeModel.isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity)
-                    .padding(.top, 70)
+                    .padding(.top, 60)
             } else if let error = storeModel.errorMessage {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 38))
+                        .font(.system(size: 32))
                         .foregroundStyle(.red)
                     Text(error)
-                        .font(.footnote)
+                        .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                     Button(L("theme_store_retry")) {
@@ -330,43 +411,43 @@ struct RepoTagOverviewView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                .padding(.top, 70)
+                .padding(.top, 60)
             } else {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 11) {
                         FastCachedAsyncImage(url: headerIconURL) { img in
                             img.resizable()
                                 .scaledToFill()
-                                .frame(width: 56, height: 56)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .frame(width: 44, height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         } placeholder: {
                             repoIconFallback
                         }
 
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(title)
-                                .font(.headline)
+                                .font(.footnote.weight(.semibold))
                                 .foregroundStyle(.primary)
 
                             if !storeModel.repoDescription.isEmpty {
                                 Text(storeModel.repoDescription)
-                                    .font(.caption)
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)
                             }
 
                             Text("\(storeModel.remoteThemes.count) gói")
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
                     }
-                    .padding(14)
+                    .padding(11)
                     .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                     Text("Tag")
-                        .font(.footnote.weight(.semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
 
@@ -401,9 +482,9 @@ struct RepoTagOverviewView: View {
                         }
                     }
                     .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
-                .padding(14)
+                .padding(12)
             }
         }
         .background(Color(.systemGroupedBackground))
@@ -413,11 +494,11 @@ struct RepoTagOverviewView: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button(action: backAction) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
                         Text(L("theme_store_title"))
                     }
-                    .font(.subheadline)
+                    .font(.footnote)
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -425,7 +506,7 @@ struct RepoTagOverviewView: View {
                     Task { await storeModel.fetchThemes(from: repo) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                 }
             }
         }
@@ -434,6 +515,7 @@ struct RepoTagOverviewView: View {
                 title: tagSel.tagTitle,
                 repoName: title,
                 repoBaseURL: repo.jsonURL,
+                accentColor: accentColor,
                 items: tagSel.items,
                 themeStore: themeStore,
                 storeModel: storeModel
@@ -443,50 +525,50 @@ struct RepoTagOverviewView: View {
 
     private var repoIconFallback: some View {
         Image(systemName: "shippingbox.fill")
-            .font(.system(size: 20))
-            .foregroundStyle(.tint)
-            .frame(width: 56, height: 56)
+            .font(.system(size: 16))
+            .foregroundStyle(accentColor)
+            .frame(width: 44, height: 44)
             .background(Color(.tertiarySystemFill))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
     @ViewBuilder
     private func tagRowButton(title: String, count: Int, systemIcon: String, showDivider: Bool, action: @escaping () -> Void) -> some View {
         VStack(spacing: 0) {
             Button(action: action) {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Image(systemName: systemIcon)
-                        .font(.system(size: 15))
-                        .foregroundStyle(.tint)
-                        .frame(width: 36, height: 36)
+                        .font(.system(size: 13))
+                        .foregroundStyle(accentColor)
+                        .frame(width: 30, height: 30)
                         .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(title)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(.primary)
                         Text("\(count) gói")
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
 
                     Spacer()
 
                     Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.tertiary)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if showDivider {
                 Divider()
-                    .opacity(0.35)
-                    .padding(.leading, 62)
+                    .opacity(0.28)
+                    .padding(.leading, 52)
             }
         }
     }
@@ -498,6 +580,7 @@ struct ThemesListView: View {
     let title: String
     let repoName: String
     let repoBaseURL: URL?
+    let accentColor: Color
     let items: [RemoteTheme]
     @ObservedObject var themeStore: PasscodeThemeStore
     @ObservedObject var storeModel: ThemeStoreModel
@@ -507,31 +590,31 @@ struct ThemesListView: View {
     var body: some View {
         ScrollView {
             if items.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 40))
+                        .font(.system(size: 32))
                         .foregroundStyle(.secondary)
                     Text(L("theme_store_no_themes"))
-                        .font(.subheadline)
+                        .font(.caption)
                         .foregroundColor(.secondary)
                 }
-                .padding(.top, 70)
+                .padding(.top, 60)
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, theme in
-                        ThemeListRow(theme: theme, repoBaseURL: repoBaseURL) {
+                        ThemeListRow(theme: theme, repoBaseURL: repoBaseURL, accentColor: accentColor) {
                             selectedPackage = theme
                         }
                         if index < items.count - 1 {
                             Divider()
-                                .opacity(0.35)
-                                .padding(.leading, 68)
+                                .opacity(0.28)
+                                .padding(.leading, 56)
                         }
                     }
                 }
                 .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .padding(14)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(12)
             }
         }
         .background(Color(.systemGroupedBackground))
@@ -542,6 +625,7 @@ struct ThemesListView: View {
                 item: pkg,
                 repoName: repoName,
                 repoBaseURL: repoBaseURL,
+                accentColor: accentColor,
                 themeStore: themeStore,
                 storeModel: storeModel
             )
@@ -552,6 +636,7 @@ struct ThemesListView: View {
 private struct ThemeListRow: View {
     let theme: RemoteTheme
     let repoBaseURL: URL?
+    let accentColor: Color
     let onTap: () -> Void
 
     private var artworkURL: URL? {
@@ -565,28 +650,28 @@ private struct ThemeListRow: View {
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 FastCachedAsyncImage(url: artworkURL) { img in
                     img.resizable()
                         .scaledToFill()
-                        .frame(width: 44, height: 44)
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 } placeholder: {
                     Image(systemName: theme.isEnsPackage ? "wrench.and.screwdriver.fill" : "photo.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(theme.isEnsPackage ? .tint : .secondary)
-                        .frame(width: 44, height: 44)
+                        .font(.system(size: 14))
+                        .foregroundColor(theme.isEnsPackage ? accentColor : Color.secondary)
+                        .frame(width: 34, height: 34)
                 }
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(theme.name)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
                     if !theme.subtitle.isEmpty {
                         Text(theme.subtitle)
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -600,23 +685,24 @@ private struct ThemeListRow: View {
                 Spacer()
 
                 Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 }
 
-// MARK: - Trang chi tiết gói (hình kích thước bình thường, không khung bọc thừa)
+// MARK: - Trang chi tiết gói
 
 struct RemotePackageDetailView: View {
     let item: RemoteTheme
     let repoName: String
     let repoBaseURL: URL?
+    let accentColor: Color
     @ObservedObject var themeStore: PasscodeThemeStore
     @ObservedObject var storeModel: ThemeStoreModel
     @ObservedObject private var patchStore = zPatchStore.shared
@@ -689,39 +775,41 @@ struct RemotePackageDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 11) {
                     FastCachedAsyncImage(url: resolvedIconURL) { img in
                         img.resizable()
                             .scaledToFill()
-                            .frame(width: 72, height: 72)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .frame(width: 50, height: 50)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     } placeholder: {
                         Image(systemName: item.isEnsPackage ? "wrench.and.screwdriver.fill" : "app.fill")
-                            .font(.system(size: 26))
-                            .foregroundStyle(item.isEnsPackage ? .tint : .secondary)
-                            .frame(width: 72, height: 72)
+                            .font(.system(size: 18))
+                            .foregroundColor(item.isEnsPackage ? accentColor : Color.secondary)
+                            .frame(width: 50, height: 50)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(item.name)
-                            .font(.title3.bold())
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(.primary)
 
                         if !item.subtitle.isEmpty {
                             Text(item.subtitle)
-                                .font(.subheadline)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
 
                         Text("\(item.authors) · \(repoName)")
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
 
                         Text("v\(item.displayVersion)")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
                             .background(Color(.tertiarySystemFill))
                             .clipShape(Capsule())
                             .padding(.top, 2)
@@ -733,77 +821,93 @@ struct RemotePackageDetailView: View {
                 } label: {
                     HStack(spacing: 6) {
                         if isInstalling {
-                            ProgressView().tint(isPackageInstalled ? .secondary : .white)
+                            ProgressView().tint(isPackageInstalled ? .secondary : .black)
                         }
                         Text(isInstalling ? L("theme_store_downloading") : (isPackageInstalled ? "Đã cài đặt" : "Cài đặt"))
-                            .font(.subheadline.weight(.semibold))
+                            .font(.footnote.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(isPackageInstalled ? Color(.tertiarySystemFill) : Color.accentColor)
-                    .foregroundStyle(isPackageInstalled ? Color.secondary : Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .frame(height: 36)
+                    .background(isPackageInstalled ? Color(.tertiarySystemFill) : accentColor)
+                    .foregroundStyle(isPackageInstalled ? Color.secondary : Color.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(isInstalling)
 
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Mô tả")
-                        .font(.headline)
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.primary)
 
-                    if !item.detailTitle.isEmpty {
-                        Text(item.detailTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                    }
-
-                    if !descriptionText.isEmpty {
-                        Text(descriptionText)
-                            .font(.body)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if !item.bundleID.isEmpty || !item.targetFile.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            if !item.bundleID.isEmpty {
-                                Text("Bundle ID: \(item.bundleID)")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
+                    if previewURLs.count <= 1 {
+                        HStack(alignment: .top, spacing: 10) {
+                            if let singlePreview = previewURLs.first {
+                                FastCachedAsyncImage(url: singlePreview) { image in
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 68, height: 108)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                } placeholder: {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color(.tertiarySystemFill))
+                                        .frame(width: 68, height: 108)
+                                        .overlay(ProgressView().scaleEffect(0.7))
+                                }
                             }
-                            if !item.targetFile.isEmpty {
-                                Text("File đích: \(ToolRunner.normalizeRelativePath(item.targetFile))")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                if !item.detailTitle.isEmpty {
+                                    Text(item.detailTitle)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                if !descriptionText.isEmpty {
+                                    Text(descriptionText)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !item.bundleID.isEmpty || !item.targetFile.isEmpty {
+                                    if !item.bundleID.isEmpty {
+                                        Text("Bundle ID: \(item.bundleID)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !item.targetFile.isEmpty {
+                                        Text("File đích: \(ToolRunner.normalizeRelativePath(item.targetFile))")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                    }
-
-                    if !previewURLs.isEmpty {
-                        if previewURLs.count == 1, let singlePreview = previewURLs.first {
-                            FastCachedAsyncImage(url: singlePreview) { image in
-                                image
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(maxWidth: .infinity)
-                                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            } placeholder: {
-                                HStack { Spacer(); ProgressView(); Spacer() }.frame(height: 220)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !item.detailTitle.isEmpty {
+                                Text(item.detailTitle)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
                             }
-                        } else {
+                            if !descriptionText.isEmpty {
+                                Text(descriptionText)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
+                                HStack(spacing: 8) {
                                     ForEach(Array(previewURLs.enumerated()), id: \.offset) { _, pURL in
                                         FastCachedAsyncImage(url: pURL) { image in
                                             image
                                                 .resizable()
                                                 .scaledToFill()
-                                                .frame(width: 170, height: 270)
-                                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                                .frame(width: 68, height: 108)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         } placeholder: {
-                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                                 .fill(Color(.tertiarySystemFill))
-                                                .frame(width: 170, height: 270)
+                                                .frame(width: 68, height: 108)
                                         }
                                     }
                                 }
@@ -812,7 +916,7 @@ struct RemotePackageDetailView: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(12)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle(item.name)
