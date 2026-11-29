@@ -1,93 +1,132 @@
 import SwiftUI
 
 struct ThemeStoreView: View {
-    @StateObject private var storeManager = ThemeStoreManager()
+    @StateObject private var storeModel = ThemeStoreModel()
     @ObservedObject var themeStore: PasscodeThemeStore
     @State private var showAddSheet = false
 
     var body: some View {
         Group {
-            if let repo = storeManager.selectedRepository {
+            if let repo = storeModel.selectedRepository {
                 RepoTagOverviewView(
                     title: repo.name,
                     themeStore: themeStore,
-                    storeManager: storeManager,
-                    backAction: { storeManager.backToRepositories() }
+                    storeModel: storeModel,
+                    backAction: { storeModel.backToRepositories() }
                 )
             } else {
-                RepositoriesListView(storeManager: storeManager)
+                RepositoriesListView(storeModel: storeModel)
             }
         }
         .navigationTitle(L("theme_store_title"))
         .toolbar {
-            if storeManager.selectedRepository == nil {
+            if storeModel.selectedRepository == nil {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showAddSheet = true } label: { Image(systemName: "plus") }
                 }
             }
         }
         .sheet(isPresented: $showAddSheet) {
-            AddRepoSheet(storeManager: storeManager)
+            AddRepoSheet(storeModel: storeModel)
         }
     }
 }
 
-// MARK: - Repos List
+// MARK: - Danh sách Repo
 
 struct RepositoriesListView: View {
-    @ObservedObject var storeManager: ThemeStoreManager
+    @ObservedObject var storeModel: ThemeStoreModel
 
     var body: some View {
-        Form {
-            if storeManager.isLoading && storeManager.repositories.isEmpty {
-                Section { HStack { Spacer(); ProgressView(); Spacer() }.padding(.vertical, 20) }
-            } else if storeManager.repositories.isEmpty {
-                Section {
-                    VStack(spacing: 12) {
-                        Image(systemName: "folder").font(.system(size: 48)).foregroundStyle(.secondary)
-                        Text(L("theme_store_empty")).font(.subheadline).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity).padding(.vertical, 20)
+        ScrollView {
+            if storeModel.isLoading && storeModel.repositories.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+            } else if storeModel.repositories.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.secondary)
+                    Text(L("theme_store_empty"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 60)
             } else {
-                Section(header: Text(L("theme_store_repos"))) {
-                    ForEach(storeManager.repositories) { repo in
-                        RepoRow(repo: repo, storeManager: storeManager)
-                            .contextMenu {
-                                Button(role: .destructive) { storeManager.removeRepo(repo) } label: {
-                                    Label(repo.parentIndex != nil ? L("theme_store_delete_group") : L("theme_store_delete_repo"), systemImage: "trash")
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(L("theme_store_repos"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(storeModel.repositories.enumerated()), id: \.element.id) { index, repo in
+                            RepoRow(repo: repo, storeModel: storeModel)
+                                .contextMenu {
+                                    Button(role: .destructive) { storeModel.removeRepo(repo) } label: {
+                                        Label(
+                                            repo.parentIndex != nil ? L("theme_store_delete_group") : L("theme_store_delete_repo"),
+                                            systemImage: "trash"
+                                        )
+                                    }
                                 }
+
+                            if index < storeModel.repositories.count - 1 {
+                                Divider().padding(.leading, 66)
                             }
+                        }
                     }
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
+                .padding(16)
             }
         }
-        .headerProminence(.increased)
+        .background(Color(.systemGroupedBackground))
     }
 }
 
 struct RepoRow: View {
     let repo: ThemeRepository
-    @ObservedObject var storeManager: ThemeStoreManager
+    @ObservedObject var storeModel: ThemeStoreModel
     @State private var themeCount: Int?
 
     var body: some View {
         Button {
-            Task { await storeManager.fetchThemes(from: repo) }
+            Task { await storeModel.fetchThemes(from: repo) }
         } label: {
             HStack(spacing: 12) {
-                iconView.frame(width: 40, height: 40)
-                VStack(alignment: .leading, spacing: 4) {
+                iconView
+                    .frame(width: 40, height: 40)
+
+                VStack(alignment: .leading, spacing: 3) {
                     Text(repo.name)
                         .foregroundColor(.primary)
-                        .font(.body)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+
                     if let c = themeCount {
-                        Text("\(c) gói").font(.caption).foregroundColor(.secondary)
+                        Text("\(c) gói")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     } else {
-                        Text(L("theme_store_loading")).font(.caption).foregroundColor(.secondary)
+                        Text(L("theme_store_loading"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
+
                 Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
         .task { await fetchCount() }
@@ -97,18 +136,25 @@ struct RepoRow: View {
         if let s = repo.iconURL, let url = URL(string: s) {
             AsyncImage(url: url) { phase in
                 if case .success(let img) = phase {
-                    img.resizable().aspectRatio(contentMode: .fill)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                } else { fallback }
+                    img.resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    fallback
+                }
             }
-        } else { fallback }
+        } else {
+            fallback
+        }
     }
 
     private var fallback: some View {
-        Image(systemName: "folder.fill")
-            .font(.system(size: 22))
+        Image(systemName: "shippingbox.fill")
+            .font(.system(size: 18))
             .foregroundColor(.secondary)
             .frame(width: 40, height: 40)
+            .background(Color(.tertiarySystemFill))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func fetchCount() async {
@@ -123,12 +169,12 @@ struct RepoRow: View {
     }
 }
 
-// MARK: - Trang tổng quan Repo (Card Repo + Mục Tag)
+// MARK: - Trang tổng quan Repo (Card Repo + Mục Tag chia ngăn theo category)
 
 struct RepoTagOverviewView: View {
     let title: String
     @ObservedObject var themeStore: PasscodeThemeStore
-    @ObservedObject var storeManager: ThemeStoreManager
+    @ObservedObject var storeModel: ThemeStoreModel
     let backAction: () -> Void
 
     @State private var activeTagSelection: ActiveTagSelection?
@@ -141,24 +187,30 @@ struct RepoTagOverviewView: View {
 
     var body: some View {
         ScrollView {
-            if storeManager.isLoading {
-                ProgressView().frame(maxWidth: .infinity).padding(.top, 60)
-            } else if let error = storeManager.errorMessage {
+            if storeModel.isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+            } else if let error = storeModel.errorMessage {
                 VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle").font(.system(size: 48)).foregroundStyle(.red)
-                    Text(error).foregroundColor(.secondary).multilineTextAlignment(.center)
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
                     Button(L("theme_store_retry")) {
-                        if let r = storeManager.selectedRepository {
-                            Task { await storeManager.fetchThemes(from: r) }
+                        if let r = storeModel.selectedRepository {
+                            Task { await storeModel.fetchThemes(from: r) }
                         }
                     }
-                }.padding(.top, 60)
+                }
+                .padding(.top, 60)
             } else {
                 VStack(alignment: .leading, spacing: 20) {
-                    // Card thông tin Repo
                     HStack(alignment: .top, spacing: 14) {
                         Group {
-                            if let iconURL = storeManager.repoHeaderIconURL {
+                            if let iconURL = storeModel.repoHeaderIconURL {
                                 AsyncImage(url: iconURL) { phase in
                                     if case .success(let img) = phase {
                                         img.resizable().scaledToFill()
@@ -170,7 +222,7 @@ struct RepoTagOverviewView: View {
                                 repoIconFallback
                             }
                         }
-                        .frame(width: 56, height: 56)
+                        .frame(width: 58, height: 58)
                         .background(Color(.tertiarySystemFill))
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
@@ -179,14 +231,14 @@ struct RepoTagOverviewView: View {
                                 .font(.headline)
                                 .foregroundStyle(.primary)
 
-                            if !storeManager.repoDescription.isEmpty {
-                                Text(storeManager.repoDescription)
+                            if !storeModel.repoDescription.isEmpty {
+                                Text(storeModel.repoDescription)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
 
-                            Text("\(storeManager.remoteThemes.count) gói")
+                            Text("\(storeModel.remoteThemes.count) gói")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
@@ -196,7 +248,6 @@ struct RepoTagOverviewView: View {
                     .background(Color(.secondarySystemGroupedBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                    // Danh sách Tag
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Tag")
                             .font(.subheadline.weight(.medium))
@@ -206,21 +257,21 @@ struct RepoTagOverviewView: View {
                         VStack(spacing: 0) {
                             tagRowButton(
                                 title: "Tất cả gói",
-                                count: storeManager.remoteThemes.count,
-                                showDivider: !storeManager.tagGroups.isEmpty
+                                count: storeModel.remoteThemes.count,
+                                showDivider: !storeModel.tagGroups.isEmpty
                             ) {
                                 activeTagSelection = ActiveTagSelection(
                                     id: "__all__",
                                     tagTitle: "Tất cả gói",
-                                    items: storeManager.remoteThemes
+                                    items: storeModel.remoteThemes
                                 )
                             }
 
-                            ForEach(Array(storeManager.tagGroups.enumerated()), id: \.element.id) { index, group in
+                            ForEach(Array(storeModel.tagGroups.enumerated()), id: \.element.id) { index, group in
                                 tagRowButton(
                                     title: group.title,
                                     count: group.items.count,
-                                    showDivider: index < storeManager.tagGroups.count - 1
+                                    showDivider: index < storeModel.tagGroups.count - 1
                                 ) {
                                     activeTagSelection = ActiveTagSelection(
                                         id: group.id,
@@ -248,8 +299,8 @@ struct RepoTagOverviewView: View {
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
-                    if let r = storeManager.selectedRepository {
-                        Task { await storeManager.fetchThemes(from: r) }
+                    if let r = storeModel.selectedRepository {
+                        Task { await storeModel.fetchThemes(from: r) }
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -263,7 +314,7 @@ struct RepoTagOverviewView: View {
                     repoName: title,
                     items: tagSel.items,
                     themeStore: themeStore,
-                    storeManager: storeManager
+                    storeModel: storeModel
                 )
             }
         }
@@ -315,14 +366,14 @@ struct RepoTagOverviewView: View {
     }
 }
 
-// MARK: - Danh sách gói khi ấn vào một mục/tag (Dạng hàng như ảnh "Tất cả gói")
+// MARK: - Danh sách gói trong từng Tag
 
 struct ThemesListView: View {
     let title: String
     let repoName: String
     let items: [RemoteTheme]
     @ObservedObject var themeStore: PasscodeThemeStore
-    @ObservedObject var storeManager: ThemeStoreManager
+    @ObservedObject var storeModel: ThemeStoreModel
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedPackage: RemoteTheme?
@@ -331,9 +382,13 @@ struct ThemesListView: View {
         ScrollView {
             if items.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "photo.on.rectangle.angled").font(.system(size: 48)).foregroundStyle(.secondary)
-                    Text(L("theme_store_no_themes")).foregroundColor(.secondary)
-                }.padding(.top, 60)
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.secondary)
+                    Text(L("theme_store_no_themes"))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.top, 60)
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, theme in
@@ -341,7 +396,7 @@ struct ThemesListView: View {
                             selectedPackage = theme
                         }
                         if index < items.count - 1 {
-                            Divider().padding(.leading, 68)
+                            Divider().padding(.leading, 70)
                         }
                     }
                 }
@@ -364,7 +419,7 @@ struct ThemesListView: View {
                     item: pkg,
                     repoName: repoName,
                     themeStore: themeStore,
-                    storeManager: storeManager
+                    storeModel: storeModel
                 )
             }
         }
@@ -428,13 +483,13 @@ private struct ThemeListRow: View {
     }
 }
 
-// MARK: - Trang chi tiết gói khi ấn vào (Khớp ảnh "Capcut")
+// MARK: - Trang chi tiết gói
 
 struct RemotePackageDetailView: View {
     let item: RemoteTheme
     let repoName: String
     @ObservedObject var themeStore: PasscodeThemeStore
-    @ObservedObject var storeManager: ThemeStoreManager
+    @ObservedObject var storeModel: ThemeStoreModel
 
     @Environment(\.dismiss) private var dismiss
     @State private var isInstalling = false
@@ -456,7 +511,6 @@ struct RemotePackageDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // Card header gói + nút Cài đặt + lưu ý tương thích
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .top, spacing: 14) {
                         AsyncImage(url: item.iconURL) { phase in
@@ -535,7 +589,6 @@ struct RemotePackageDetailView: View {
                 .background(Color(.secondarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                // Phần Mô tả + Ảnh Preview
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Mô tả")
                         .font(.headline)
@@ -617,7 +670,7 @@ struct RemotePackageDetailView: View {
         isInstalling = true
         Task {
             do {
-                try await storeManager.downloadAndImportTheme(item, themeStore: themeStore)
+                try await storeModel.downloadAndImportTheme(item, themeStore: themeStore)
                 await MainActor.run {
                     isInstalling = false
                     isInstalled = true
@@ -639,10 +692,10 @@ struct RemotePackageDetailView: View {
     }
 }
 
-// MARK: - Add Repo Sheet
+// MARK: - Thêm Repo
 
 struct AddRepoSheet: View {
-    @ObservedObject var storeManager: ThemeStoreManager
+    @ObservedObject var storeModel: ThemeStoreModel
     @Environment(\.dismiss) var dismiss
     @State private var urlText = ""
     @State private var isAdding = false
@@ -678,7 +731,7 @@ struct AddRepoSheet: View {
 
     private func add() async {
         isAdding = true; errorText = nil; defer { isAdding = false }
-        do { try await storeManager.addRepo(urlString: urlText); dismiss() }
+        do { try await storeModel.addRepo(urlString: urlText); dismiss() }
         catch { errorText = error.localizedDescription }
     }
 }

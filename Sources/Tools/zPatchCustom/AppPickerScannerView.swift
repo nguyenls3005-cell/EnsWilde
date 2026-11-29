@@ -224,6 +224,7 @@ struct AppPickerScannerView: View {
     @Binding var relativeDestPath: String
     @Binding var sourcePath: String
     var onSavePatch: (() -> Void)? = nil
+    var onSelectBundleID: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
 
@@ -242,24 +243,28 @@ struct AppPickerScannerView: View {
         bundleID: Binding<String> = .constant(""),
         relativeDestPath: Binding<String> = .constant(""),
         sourcePath: Binding<String> = .constant(""),
-        onSavePatch: (() -> Void)? = nil
+        onSavePatch: (() -> Void)? = nil,
+        onSelectBundleID: ((String) -> Void)? = nil
     ) {
         self._bundleID = bundleID
         self._relativeDestPath = relativeDestPath
         self._sourcePath = sourcePath
         self.onSavePatch = onSavePatch
+        self.onSelectBundleID = onSelectBundleID
     }
 
     init(
         selectedBundleID: Binding<String>,
         relativeDestPath: Binding<String> = .constant(""),
         sourcePath: Binding<String> = .constant(""),
-        onSavePatch: (() -> Void)? = nil
+        onSavePatch: (() -> Void)? = nil,
+        onSelectBundleID: ((String) -> Void)? = nil
     ) {
         self._bundleID = selectedBundleID
         self._relativeDestPath = relativeDestPath
         self._sourcePath = sourcePath
         self.onSavePatch = onSavePatch
+        self.onSelectBundleID = onSelectBundleID
     }
 
     private var filteredFiles: [ScannedAppFileEntry] {
@@ -571,6 +576,7 @@ struct AppPickerScannerView: View {
         store.savePatches()
         UserDefaults.standard.set(true, forKey: "ShowApplyTab")
 
+        onSelectBundleID?(normBid)
         onSavePatch?()
         dismiss()
     }
