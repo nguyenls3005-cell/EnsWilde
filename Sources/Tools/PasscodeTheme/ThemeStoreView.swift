@@ -128,7 +128,7 @@ struct ThemeStoreView: View {
                         Button { showAddSheet = true } label: {
                             Image(systemName: "plus")
                                 .font(.system(size: 15, weight: .semibold))
-                                .frame(width: 34, height: 34)
+                                .frame(width: 36, height: 36)
                                 .background(.ultraThinMaterial)
                                 .clipShape(Circle())
                         }
@@ -139,7 +139,7 @@ struct ThemeStoreView: View {
                 AddRepoSheet(storeModel: storeModel)
             }
         }
-        .tint(.orange)
+        .tint(Color(red: 0.68, green: 0.84, blue: 0.98))
     }
 }
 
@@ -186,17 +186,13 @@ struct RepositoriesListView: View {
 
                             if index < storeModel.repositories.count - 1 {
                                 Divider()
-                                    .opacity(0.45)
-                                    .padding(.leading, 72)
+                                    .opacity(0.35)
+                                    .padding(.leading, 74)
                             }
                         }
                     }
                     .background(Color(.secondarySystemGroupedBackground))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                 }
                 .padding(16)
             }
@@ -216,7 +212,7 @@ struct RepoRow: View {
         } label: {
             HStack(spacing: 13) {
                 iconView
-                    .frame(width: 46, height: 46)
+                    .frame(width: 48, height: 48)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(repo.name)
@@ -264,7 +260,7 @@ struct RepoRow: View {
         Image(systemName: "shippingbox.fill")
             .font(.system(size: 18))
             .foregroundColor(.orange)
-            .frame(width: 46, height: 46)
+            .frame(width: 48, height: 48)
             .background(Color(.tertiarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
@@ -328,13 +324,13 @@ struct RepoTagOverviewView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .top, spacing: 14) {
                         FastCachedAsyncImage(url: headerIconURL) { img in
-                            img.resizable().scaledToFill()
+                            img.resizable()
+                                .scaledToFill()
+                                .frame(width: 64, height: 64)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         } placeholder: {
                             repoIconFallback
                         }
-                        .frame(width: 62, height: 62)
-                        .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text(title)
@@ -356,11 +352,7 @@ struct RepoTagOverviewView: View {
                     }
                     .padding(16)
                     .background(Color(.secondarySystemGroupedBackground))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Tag")
@@ -399,11 +391,7 @@ struct RepoTagOverviewView: View {
                             }
                         }
                         .background(Color(.secondarySystemGroupedBackground))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                     }
                 }
                 .padding(16)
@@ -432,7 +420,7 @@ struct RepoTagOverviewView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
                         .background(.ultraThinMaterial)
                         .clipShape(Circle())
                 }
@@ -454,6 +442,9 @@ struct RepoTagOverviewView: View {
         Image(systemName: "shippingbox.fill")
             .font(.system(size: 24))
             .foregroundStyle(.orange)
+            .frame(width: 64, height: 64)
+            .background(Color(.tertiarySystemFill))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     @ViewBuilder
@@ -466,7 +457,7 @@ struct RepoTagOverviewView: View {
                         .foregroundStyle(.orange)
                         .frame(width: 38, height: 38)
                         .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
@@ -491,7 +482,7 @@ struct RepoTagOverviewView: View {
 
             if showDivider {
                 Divider()
-                    .opacity(0.45)
+                    .opacity(0.35)
                     .padding(.leading, 66)
             }
         }
@@ -529,17 +520,13 @@ struct ThemesListView: View {
                         }
                         if index < items.count - 1 {
                             Divider()
-                                .opacity(0.45)
+                                .opacity(0.35)
                                 .padding(.leading, 76)
                         }
                     }
                 }
                 .background(Color(.secondarySystemGroupedBackground))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .padding(16)
             }
         }
@@ -576,36 +563,22 @@ private struct ThemeListRow: View {
         Button(action: onTap) {
             HStack(spacing: 13) {
                 FastCachedAsyncImage(url: artworkURL) { img in
-                    img.resizable().scaledToFill()
+                    img.resizable()
+                        .scaledToFill()
+                        .frame(width: 48, height: 48)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 } placeholder: {
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(Color(.tertiarySystemFill))
-                        .overlay(
-                            Image(systemName: theme.isEnsPackage ? "wrench.and.screwdriver.fill" : "photo.fill")
-                                .foregroundStyle(theme.isEnsPackage ? .orange : .secondary)
-                        )
+                    Image(systemName: theme.isEnsPackage ? "wrench.and.screwdriver.fill" : "photo.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(theme.isEnsPackage ? .orange : .secondary)
+                        .frame(width: 48, height: 48)
                 }
-                .frame(width: 48, height: 48)
-                .background(Color(.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(theme.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        if theme.isEnsPackage {
-                            Text("ENS")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.orange.opacity(0.2))
-                                .foregroundStyle(.orange)
-                                .clipShape(Capsule())
-                        }
-                    }
+                    Text(theme.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
 
                     if !theme.subtitle.isEmpty {
                         Text(theme.subtitle)
@@ -634,7 +607,7 @@ private struct ThemeListRow: View {
     }
 }
 
-// MARK: - Trang chi tiết gói
+// MARK: - Trang chi tiết gói (Y chang layout ảnh mẫu: icon/preview trong suốt, không cục bọc thừa)
 
 struct RemotePackageDetailView: View {
     let item: RemoteTheme
@@ -695,27 +668,25 @@ struct RemotePackageDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
+                // Header gói (không khung xám đục sau lưng)
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .top, spacing: 14) {
                         FastCachedAsyncImage(url: resolvedIconURL) { img in
-                            img.resizable().scaledToFill()
+                            img.resizable()
+                                .scaledToFill()
+                                .frame(width: 76, height: 76)
+                                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                         } placeholder: {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color(.tertiarySystemFill))
-                                .overlay(
-                                    Image(systemName: item.isEnsPackage ? "wrench.and.screwdriver.fill" : "app.fill")
-                                        .font(.title2)
-                                        .foregroundStyle(item.isEnsPackage ? .orange : .secondary)
-                                )
+                            Image(systemName: item.isEnsPackage ? "wrench.and.screwdriver.fill" : "app.fill")
+                                .font(.system(size: 28))
+                                .foregroundStyle(item.isEnsPackage ? .orange : .secondary)
+                                .frame(width: 76, height: 76)
                         }
-                        .frame(width: 72, height: 72)
-                        .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.name)
-                                .font(.title3.bold())
+                                .font(.title2.bold())
                                 .foregroundStyle(.primary)
 
                             if !item.subtitle.isEmpty {
@@ -730,10 +701,10 @@ struct RemotePackageDetailView: View {
                                 .foregroundStyle(.secondary)
 
                             Text("🏷 \(item.displayVersion)")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Color(.tertiarySystemFill))
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(.ultraThinMaterial)
                                 .clipShape(Capsule())
                                 .padding(.top, 2)
                         }
@@ -744,86 +715,70 @@ struct RemotePackageDetailView: View {
                     } label: {
                         HStack(spacing: 6) {
                             if isInstalling {
-                                ProgressView().tint(isPackageInstalled ? .secondary : .white)
+                                ProgressView().tint(isPackageInstalled ? .secondary : .black)
                             }
                             Text(isInstalling ? L("theme_store_downloading") : (isPackageInstalled ? "Đã cài đặt" : "Cài đặt"))
-                                .font(.subheadline.weight(.semibold))
+                                .font(.headline.weight(.semibold))
                         }
                         .frame(maxWidth: .infinity)
-                        .frame(height: 46)
-                        .background(isPackageInstalled ? Color(.tertiarySystemFill) : Color.orange)
-                        .foregroundStyle(isPackageInstalled ? Color.secondary : Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .frame(height: 48)
+                        .background(isPackageInstalled ? Color(.tertiarySystemFill) : Color(red: 0.68, green: 0.84, blue: 0.98))
+                        .foregroundStyle(isPackageInstalled ? Color.secondary : Color.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(isInstalling)
                 }
-                .padding(16)
-                .background(Color(.secondarySystemGroupedBackground))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
 
+                // Phần Mô tả & Ảnh preview (không bọc cục nền sau lưng)
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Mô tả")
-                        .font(.headline)
+                        .font(.title3.bold())
                         .foregroundStyle(.primary)
 
-                    VStack(alignment: .leading, spacing: 14) {
-                        if !item.detailTitle.isEmpty {
-                            Text(item.detailTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    if !item.detailTitle.isEmpty {
+                        Text(item.detailTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
-                        if !descriptionText.isEmpty {
-                            Text(descriptionText)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    if !descriptionText.isEmpty {
+                        Text(descriptionText)
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
-                        if !item.bundleID.isEmpty || !item.targetFile.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                if !item.bundleID.isEmpty {
-                                    Text("Bundle ID: \(item.bundleID)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                if !item.targetFile.isEmpty {
-                                    Text("File đích: \(ToolRunner.normalizeRelativePath(item.targetFile))")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
+                    if !item.bundleID.isEmpty || !item.targetFile.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if !item.bundleID.isEmpty {
+                                Text("Bundle ID: \(item.bundleID)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
                             }
-                        }
-
-                        if let previewURL = resolvedPreviewURL {
-                            FastCachedAsyncImage(url: previewURL) { image in
-                                image
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(maxWidth: .infinity)
-                                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            } placeholder: {
-                                HStack { Spacer(); ProgressView(); Spacer() }.frame(height: 220)
+                            if !item.targetFile.isEmpty {
+                                Text("File đích: \(ToolRunner.normalizeRelativePath(item.targetFile))")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+                    if let previewURL = resolvedPreviewURL {
+                        FastCachedAsyncImage(url: previewURL) { image in
+                            image
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity)
+                                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        } placeholder: {
+                            HStack { Spacer(); ProgressView(); Spacer() }.frame(height: 220)
+                        }
+                    }
                 }
             }
-            .padding(16)
+            .padding(18)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle(item.name)
