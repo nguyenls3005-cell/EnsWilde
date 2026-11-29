@@ -855,7 +855,7 @@ extension zPatchStore {
                 throw NSError(
                     domain: "zPatch.3105",
                     code: -32,
-                    userInfo: [NSLocalizedDescriptionKey: "Gói .3105 (\(pkgID.isEmpty ? fallbackName : pkgID)) được mã hóa khóa và cần mật khẩu/khóa giải mã riêng."]
+                    userInfo: [NSLocalizedDescriptionKey: "Gói .3105 (\(pkgID.isEmpty ? fallbackName : pkgID)) đang có khóa mã hóa và chưa có khóa/thuật toán giải mã."]
                 )
             }
 
@@ -886,7 +886,39 @@ extension zPatchStore {
             )
         }
 
-        return try JSONDecoder().decode(zPatchEnsBundle.self, from: rawData)
+        if rawData.starts(with: Data("bplist00".utf8)),
+           let plist = try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) as? [String: Any] {
+            let bid = (plist["bundleID"] as? String) ?? (plist["bundleId"] as? String) ?? ""
+            let appName = (plist["appName"] as? String) ?? fallbackName
+            let relDest = (plist["relativeDestPath"] as? String) ?? "Library/Cookies/Cookies.binarycookies"
+            let container = (plist["containerPath"] as? String) ?? ""
+            let srcName = (plist["sourceFileName"] as? String) ?? "payload.bin"
+            let payloadData = (plist["payload"] as? Data) ?? (plist["encryptedPayload"] as? Data) ?? Data()
+
+            if !payloadData.isEmpty {
+                return zPatchEnsBundle(
+                    bundleID: bid,
+                    appName: appName,
+                    relativeDestPath: relDest,
+                    containerPath: container,
+                    sourceFileName: srcName,
+                    payloadBase64: payloadData.base64EncodedString(),
+                    iconPNGBase64: nil,
+                    isEnabled: true,
+                    createdDate: Date()
+                )
+            }
+        }
+
+        do {
+            return try JSONDecoder().decode(zPatchEnsBundle.self, from: rawData)
+        } catch {
+            throw NSError(
+                domain: "zPatch.import",
+                code: -39,
+                userInfo: [NSLocalizedDescriptionKey: "Định dạng file không khớp chuẩn .ens hoặc .3105 hỗ trợ (\(error.localizedDescription))."]
+            )
+        }
     }
 
     @discardableResult
