@@ -11,8 +11,21 @@ private struct ScannedAppItem: Identifiable, Hashable {
 
 private enum InstalledAppScanner {
     private static let fm = FileManager.default
-    private static let primaryRoot = "/var/mobile/Containers/Data/Application"
-    private static let fallbackRoot = "/private/var/mobile/Containers/Data/Application"
+    private static let candidateRoots = [
+        "/var/mobile/Containers/Data/Application",
+        "/private/var/mobile/Containers/Data/Application"
+    ]
+
+    private static func extractUUID(from path: String) -> String? {
+        let comps = path.components(separatedBy: "/")
+        for comp in comps.reversed() {
+            let trimmed = comp.trimmingCharacters(in: .whitespacesAndNewlines)
+            if UUID(uuidString: trimmed) != nil {
+                return trimmed.uppercased()
+            }
+        }
+        return nil
+    }
 
     private static func readableName(fromBundleID bid: String, plistName: String?, cachedName: String?) -> String {
         if let p = plistName?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
@@ -30,6 +43,76 @@ private enum InstalledAppScanner {
             return last.capitalized
         }
         return bid
+    }
+
+    private static func buildUUIDLookupMaps() -> (
+        uuidToBid: [String: String],
+        uuidToName: [String: String],
+        uuidToContainer: [String: String]
+    ) {
+        var uuidToBid: [String: String] = [:]
+        var uuidToName: [String: String] = [:]
+        var uuidToContainer: [String: String] = [:]
+
+        let store = zPatchStore.shared
+        store.ensureLoaded()
+
+        for rec in CSStoreEngine.shared.allAppRecords() {
+            let bid = zPatchItem.normalizedBundleID(rec.bundleID)
+            guard !bid.isEmpty else { continue }
+
+            var foundName: String?
+            let mirror = Mirror(reflecting: rec)
+            for child in mirror.children {
+                guard let label = child.label?.lowercased() else { continue }
+                if ["displayname", "appname", "name", "localizedname", "bundledisplayname", "title", "itemname"].contains(label),
+                   let str = child.value as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    foundName = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+            if foundName == nil, let obj = rec as? NSObject {
+                for key in ["displayName", "appName", "name", "localizedName", "bundleDisplayName", "title"] {
+                    if let str = obj.value(forKey: key) as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        foundName = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        break
+                    }
+                }
+            }
+            if foundName == nil {
+                foundName = store.cachedAppName(for: bid)
+            }
+
+            let rawContainer = rec.dataContainerPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawContainer.isEmpty, let uuid = extractUUID(from: rawContainer) {
+                uuidToBid[uuid] = bid
+                uuidToContainer[uuid] = CSStoreEngine.normalizeVarPath(rawContainer)
+                if let foundName, !foundName.isEmpty {
+                    uuidToName[uuid] = foundName
+                }
+            }
+        }
+
+        for patch in store.patches {
+            let bid = zPatchItem.normalizedBundleID(patch.bundleID)
+            guard !bid.isEmpty else { continue }
+            if let cachedPath = patch.cachedDestinationPath, !cachedPath.isEmpty,
+               let uuid = extractUUID(from: cachedPath) {
+                if uuidToBid[uuid] == nil {
+                    uuidToBid[uuid] = bid
+                }
+                if uuidToContainer[uuid] == nil {
+                    uuidToContainer[uuid] = CSStoreEngine.normalizeVarPath(cachedPath)
+                }
+            }
+            if let cachedName = store.cachedAppName(for: bid), !cachedName.isEmpty {
+                for (u, b) in uuidToBid where b.caseInsensitiveCompare(bid) == .orderedSame && uuidToName[u] == nil {
+                    uuidToName[u] = cachedName
+                }
+            }
+        }
+
+        return (uuidToBid, uuidToName, uuidToContainer)
     }
 
     static func quickCachedApps() -> [ScannedAppItem] {
@@ -69,14 +152,18 @@ private enum InstalledAppScanner {
             mapByKey[cached.id] = cached
         }
 
+        let lookups = buildUUIDLookupMaps()
+
         let activeRoot: String
-        if fm.fileExists(atPath: primaryRoot) {
-            activeRoot = primaryRoot
+        if fm.fileExists(atPath: candidateRoots[0]) {
+            activeRoot = candidateRoots[0]
         } else {
-            activeRoot = fallbackRoot
+            activeRoot = candidateRoots[1]
         }
 
-        _ = grantReadFast(at: activeRoot)
+        if !fm.isReadableFile(atPath: activeRoot) {
+            _ = grantReadFast(at: activeRoot)
+        }
 
         var dirPaths: [String] = []
         if let names = try? fm.contentsOfDirectory(atPath: activeRoot), !names.isEmpty {
@@ -89,13 +176,14 @@ private enum InstalledAppScanner {
 
         for rawDir in dirPaths {
             let stdDir = CSStoreEngine.normalizeVarPath((rawDir as NSString).standardizingPath)
-            let uuid = (stdDir as NSString).lastPathComponent.uppercased()
-            guard UUID(uuidString: uuid) != nil, !seenUUIDs.contains(uuid) else { continue }
+            guard let uuid = extractUUID(from: stdDir), !seenUUIDs.contains(uuid) else { continue }
             seenUUIDs.insert(uuid)
 
-            var detectedBid: String?
+            var detectedBid: String? = lookups.uuidToBid[uuid]
+            var detectedName: String? = lookups.uuidToName[uuid]
 
-            if let xattrBid = getBIDFromXattr(URL(fileURLWithPath: stdDir)) {
+            if detectedBid == nil,
+               let xattrBid = getBIDFromXattr(URL(fileURLWithPath: stdDir)) {
                 let cleaned = zPatchItem.normalizedBundleID(xattrBid)
                 if !cleaned.isEmpty {
                     detectedBid = cleaned
@@ -114,33 +202,32 @@ private enum InstalledAppScanner {
                 }
             }
 
-            let finalBid = detectedBid ?? uuid
-            var plistAppName: String?
-
-            if let bid = detectedBid {
+            if let bid = detectedBid, detectedName == nil {
                 let prefsPath = (stdDir as NSString).appendingPathComponent("Library/Preferences/\(bid).plist")
                 if let pData = try? readDataFast(at: prefsPath),
                    let pDict = try? PropertyListSerialization.propertyList(from: pData, options: [], format: nil) as? [String: Any] {
                     for key in ["CFBundleDisplayName", "CFBundleName", "AppName", "DisplayName"] {
                         if let val = pDict[key] as? String,
                            !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            plistAppName = val
+                            detectedName = val.trimmingCharacters(in: .whitespacesAndNewlines)
                             break
                         }
                     }
                 }
             }
 
+            let finalBid = detectedBid ?? uuid
             let finalName = readableName(
                 fromBundleID: finalBid,
-                plistName: plistAppName,
+                plistName: detectedName,
                 cachedName: store.cachedAppName(for: finalBid)
             )
+            let resolvedContainer = lookups.uuidToContainer[uuid] ?? stdDir
 
             let key = finalBid.lowercased()
             if let existing = mapByKey[key] {
-                let bestName = (plistAppName != nil) ? finalName : existing.name
-                let bestContainer = existing.containerPath.isEmpty ? stdDir : existing.containerPath
+                let bestName = (detectedName != nil || existing.name == existing.bundleID) ? finalName : existing.name
+                let bestContainer = existing.containerPath.isEmpty ? resolvedContainer : existing.containerPath
                 mapByKey[key] = ScannedAppItem(
                     id: existing.id,
                     name: bestName,
@@ -152,7 +239,7 @@ private enum InstalledAppScanner {
                     id: key,
                     name: finalName,
                     bundleID: finalBid,
-                    containerPath: stdDir
+                    containerPath: resolvedContainer
                 )
             }
         }
