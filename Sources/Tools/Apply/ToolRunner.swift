@@ -104,7 +104,7 @@ private enum RunnerSandboxHelper {
                 lastErrno = errno
             }
 
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe), !data.isEmpty {
                 return data
             }
         }
@@ -116,6 +116,15 @@ private enum RunnerSandboxHelper {
         let rawData = try readData(at: ensURL.path)
         guard !rawData.isEmpty else {
             throw RunnerFileError.emptyOrInvalidEns("Dữ liệu 0 byte")
+        }
+
+        if let jsonObj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+           let b64 = jsonObj["payloadBase64"] as? String,
+           let decodedPayload = Data(base64Encoded: b64),
+           !decodedPayload.isEmpty {
+            let bid = (jsonObj["bundleID"] as? String) ?? (jsonObj["bundleId"] as? String)
+            let rel = (jsonObj["relativeDestPath"] as? String) ?? (jsonObj["targetFile"] as? String) ?? (jsonObj["destPath"] as? String)
+            return (decodedPayload, bid, rel)
         }
 
         let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ens_read_\(UUID().uuidString)", isDirectory: true)
@@ -314,17 +323,17 @@ class ToolRunner: ObservableObject {
 
     private func applyZPatchDirectly(store: zPatchStore, onLog: @escaping (String) -> Void) throws {
         let fm = FileManager.default
-        let activePatches = store.patches.filter { $0.isEnabled || $0.pendingRevert }
+        let activeIndices = store.patches.indices.filter { store.patches[$0].isEnabled || store.patches[$0].pendingRevert }
 
-        guard !activePatches.isEmpty else {
+        guard !activeIndices.isEmpty else {
             onLog("[zPatch] Không có patch nào đang bật.")
             return
         }
 
-        for idx in store.patches.indices {
-            var patch = store.patches[idx]
-            guard patch.isEnabled || patch.pendingRevert else { continue }
+        var updatedPatches = store.patches
 
+        for idx in activeIndices {
+            var patch = updatedPatches[idx]
             let cleanRel = Self.normalizeRelativePath(patch.relativeDestPath)
             patch.relativeDestPath = cleanRel
 
@@ -353,8 +362,8 @@ class ToolRunner: ObservableObject {
                 let backupData = try RunnerSandboxHelper.readData(at: backupPath)
                 try overwriteFileViaPwrite(data: backupData, destPath: destPath, destDir: destDir)
                 patch.pendingRevert = false
-                store.patches[idx] = patch
-                onLog("[zPatch] Đã Revert thành công: \(destPath)")
+                updatedPatches[idx] = patch
+                onLog("[zPatch] Đã Revert thành công: \(destPath) (\(backupData.count) bytes)")
                 continue
             }
 
@@ -363,6 +372,22 @@ class ToolRunner: ObservableObject {
                     domain: "zPatchCustom",
                     code: -53,
                     userInfo: [NSLocalizedDescriptionKey: "[zPatch] Chưa chọn file nguồn cho \(patch.bundleID)"]
+                )
+            }
+
+            let sourceData: Data
+            if URL(fileURLWithPath: patch.sourcePath).pathExtension.lowercased() == "ens" {
+                let extracted = try RunnerSandboxHelper.extractEnsPayload(from: URL(fileURLWithPath: patch.sourcePath))
+                sourceData = extracted.payloadData
+            } else {
+                sourceData = try RunnerSandboxHelper.readData(at: patch.sourcePath)
+            }
+
+            guard !sourceData.isEmpty else {
+                throw NSError(
+                    domain: "zPatchCustom",
+                    code: -54,
+                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Dữ liệu nguồn rỗng cho \(patch.bundleID)"]
                 )
             }
 
@@ -377,19 +402,12 @@ class ToolRunner: ObservableObject {
                 }
             }
 
-            let sourceData: Data
-            if URL(fileURLWithPath: patch.sourcePath).pathExtension.lowercased() == "ens" {
-                let extracted = try RunnerSandboxHelper.extractEnsPayload(from: URL(fileURLWithPath: patch.sourcePath))
-                sourceData = extracted.payloadData
-            } else {
-                sourceData = try RunnerSandboxHelper.readData(at: patch.sourcePath)
-            }
-
             try overwriteFileViaPwrite(data: sourceData, destPath: destPath, destDir: destDir)
-            store.patches[idx] = patch
-            onLog("[zPatch] Ghi đè thành công: \(destPath)")
+            updatedPatches[idx] = patch
+            onLog("[zPatch] Ghi đè thành công: \(destPath) (\(sourceData.count) bytes)")
         }
 
+        store.patches = updatedPatches
         store.pendingApply = false
         store.savePatches()
     }
@@ -456,7 +474,7 @@ class ToolRunner: ObservableObject {
 
         for root in roots {
             _ = RunnerSandboxHelper.grantReadAccess(for: root)
-            var subDirs = fsHandlers.getDirPaths(root, forceRefresh: true)
+            var subDirs = fsHandlers.getDirPaths(root, forceRefresh: false)
             if subDirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
                 subDirs = names.map { (root as NSString).appendingPathComponent($0) }
             }
@@ -504,9 +522,28 @@ class ToolRunner: ObservableObject {
     }
 
     private func overwriteFileViaPwrite(data: Data, destPath: String, destDir: String) throws {
-        _ = wq.grantAccess(path: destDir, requireWrite: true, allowFsgetpathFallback: true)
-        _ = wq.grantAccess(path: destPath, requireWrite: true, allowFsgetpathFallback: true)
-        _ = NativeWorseQuery.shared.grantViaFsgetpath(targetFile: destPath, requireWrite: true, allowRecursiveWq: true)
+        var leasedPaths: [String] = []
+
+        let (okDir, _, _) = wq.grantAccess(path: destDir, requireWrite: true, allowFsgetpathFallback: true)
+        if okDir { leasedPaths.append(destDir) }
+
+        let (okFile, _, _) = wq.grantAccess(path: destPath, requireWrite: true, allowFsgetpathFallback: true)
+        if okFile { leasedPaths.append(destPath) }
+
+        let (fsFd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
+            targetFile: destPath,
+            requireWrite: true,
+            allowRecursiveWq: true
+        )
+        if fsFd >= 0 {
+            Darwin.close(Int32(truncatingIfNeeded: fsFd))
+        }
+
+        defer {
+            for p in leasedPaths.reversed() {
+                wq.releaseAccess(path: p)
+            }
+        }
 
         var st = stat()
         if stat(destPath, &st) == 0, (st.st_flags & UInt32(UF_IMMUTABLE)) != 0 {
@@ -524,22 +561,36 @@ class ToolRunner: ObservableObject {
         }
         defer { Darwin.close(Int32(truncatingIfNeeded: fd)) }
 
-        let oldSize = lseek(fd, 0, SEEK_END)
-        let written = data.withUnsafeBytes { ptr -> Int in
-            guard let base = ptr.baseAddress else { return -1 }
-            return pwrite(fd, base, data.count, 0)
+        var totalWritten = 0
+        while totalWritten < data.count {
+            let n = data.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return pwrite(fd, base.advanced(by: totalWritten), data.count - totalWritten, off_t(totalWritten))
+            }
+            if n > 0 {
+                totalWritten += n
+            } else if n == 0 {
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                throw NSError(
+                    domain: "zPatchCustom",
+                    code: Int(err),
+                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Ghi đè thất bại (\(destPath)): pwrite lỗi (errno: \(err))"]
+                )
+            }
         }
-        guard written == data.count else {
-            let err = errno
+
+        guard totalWritten == data.count else {
             throw NSError(
                 domain: "zPatchCustom",
-                code: Int(err),
-                userInfo: [NSLocalizedDescriptionKey: "[zPatch] Ghi đè thất bại (\(destPath)): pwrite lỗi (errno: \(err))"]
+                code: -55,
+                userInfo: [NSLocalizedDescriptionKey: "[zPatch] Ghi đè thiếu byte (\(destPath)): \(totalWritten)/\(data.count)"]
             )
         }
-        if oldSize > off_t(data.count) {
-            ftruncate(fd, off_t(data.count))
-        }
+
+        _ = ftruncate(fd, off_t(data.count))
         if fcntl(fd, F_FULLFSYNC) == -1 {
             fsync(fd)
         }

@@ -126,7 +126,6 @@ struct zPatchCustomView: View {
         }
     }
 
-    /// Chuẩn hóa đường dẫn tương đối để tránh bị ghép trùng lặp như `Library/Cookies/Library/Cookies/...`
     private func sanitizeRelativeDest(_ raw: String) -> String {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while cleaned.hasPrefix("/") {
@@ -540,8 +539,12 @@ struct zPatchCustomView: View {
 
     private func importSourceURL(_ url: URL) {
         let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let patchDir = docsURL.appendingPathComponent("zPatchCustomFiles", isDirectory: true)
-        let safeName = url.lastPathComponent.isEmpty ? "imported_file.bin" : url.lastPathComponent
+        let folderID = editingPatch?.id.uuidString ?? UUID().uuidString
+        let patchDir = docsURL
+            .appendingPathComponent("zPatchCustomFiles", isDirectory: true)
+            .appendingPathComponent(folderID, isDirectory: true)
+        let rawName = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = rawName.isEmpty ? "imported_file.bin" : rawName
         let destURL = patchDir.appendingPathComponent(safeName)
 
         let accessed = url.startAccessingSecurityScopedResource()
@@ -556,10 +559,17 @@ struct zPatchCustomView: View {
             if FileManager.default.fileExists(atPath: destURL.path) {
                 try FileManager.default.removeItem(at: destURL)
             }
-            let data = try Data(contentsOf: url)
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            guard !data.isEmpty else {
+                throw NSError(
+                    domain: "zPatchCustom",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "File nguồn rỗng (0 byte)."]
+                )
+            }
             try data.write(to: destURL, options: .atomic)
             newSourcePath = destURL.path
-            GLOBAL_LOG.step("Đã chọn file nguồn: \(safeName)")
+            GLOBAL_LOG.step("Đã chọn file nguồn: \(safeName) (\(data.count) bytes)")
         } catch {
             GLOBAL_LOG.error("Chạy không thành công")
             GLOBAL_LOG.error("Chi tiết lỗi: \(error.localizedDescription)")
