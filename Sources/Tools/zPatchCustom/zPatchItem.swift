@@ -484,7 +484,7 @@ final class zPatchStore: ObservableObject {
                     let (ok, msg) = writePayload(backupData, to: targetURL)
                     if ok {
                         snapshot[idx].pendingRevert = false
-                        onLog("[zPatch] Đã revert: \(targetPath)")
+                        onLog("[zPatch] Đã revert: \(targetPath) (\(backupData.count) bytes)")
                     } else {
                         onLog("[zPatch] Revert lỗi (\(targetPath)): \(msg)")
                     }
@@ -518,7 +518,7 @@ final class zPatchStore: ObservableObject {
 
                     let (ok, msg) = writePayload(sourceData, to: targetURL)
                     if ok {
-                        onLog("[zPatch] Đã ghi đè thành công: \(targetPath)")
+                        onLog("[zPatch] Đã ghi đè thành công: \(targetPath) (\(sourceData.count) bytes)")
                     } else {
                         onLog("[zPatch] Ghi đè thất bại (\(targetPath)): \(msg)")
                     }
@@ -702,8 +702,199 @@ extension zPatchStore {
         }
     }
 
+    func build3105Data(
+        for patch: zPatchItem,
+        appName: String? = nil,
+        icon: UIImage? = nil
+    ) -> Result<Data, Error> {
+        let cleanBID = zPatchItem.normalizedBundleID(patch.bundleID)
+        guard !cleanBID.isEmpty else {
+            return .failure(NSError(
+                domain: "zPatch.3105",
+                code: -20,
+                userInfo: [NSLocalizedDescriptionKey: "Bundle ID trống, không thể export .3105."]
+            ))
+        }
+
+        let sourcePath = patch.sourcePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sourcePath.isEmpty, FileManager.default.fileExists(atPath: sourcePath) else {
+            return .failure(NSError(
+                domain: "zPatch.3105",
+                code: -21,
+                userInfo: [NSLocalizedDescriptionKey: "File nguồn không tồn tại: \(sourcePath)"]
+            ))
+        }
+
+        let payloadData: Data
+        do {
+            payloadData = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
+        } catch {
+            return .failure(NSError(
+                domain: "zPatch.3105",
+                code: -22,
+                userInfo: [NSLocalizedDescriptionKey: "Không đọc được file nguồn: \(error.localizedDescription)"]
+            ))
+        }
+
+        let resolvedName: String = {
+            if let n = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty {
+                return n
+            }
+            if let cached = cachedAppName(for: cleanBID), !cached.isEmpty {
+                return cached
+            }
+            return cleanBID.split(separator: ".").last.map(String.init) ?? cleanBID
+        }()
+
+        let resolvedContainer: String = {
+            if let cached = patch.cachedDestinationPath, !cached.isEmpty {
+                return (cached as NSString).deletingLastPathComponent
+            }
+            if let mapped = cachedContainer(for: cleanBID), !mapped.isEmpty {
+                return mapped
+            }
+            return zPatchItem.baseContainerPrefix + cleanBID
+        }()
+
+        let srcName = URL(fileURLWithPath: sourcePath).lastPathComponent
+        let plistDict: [String: Any] = [
+            "schemaVersion": 1,
+            "keyAADVersion": 1,
+            "packageID": patch.id.uuidString,
+            "isPasswordProtected": false,
+            "kdfSalt": Data(),
+            "kdfIterations": 0,
+            "wrappedContentKey": Data(),
+            "keyFingerprint": "",
+            "bundleID": cleanBID,
+            "appName": resolvedName,
+            "containerPath": resolvedContainer,
+            "relativeDestPath": patch.relativeDestPath,
+            "sourceFileName": srcName.isEmpty ? "payload.bin" : srcName,
+            "encryptedPayload": payloadData
+        ]
+
+        do {
+            let bplistData = try PropertyListSerialization.data(
+                fromPropertyList: plistDict,
+                format: .binary,
+                options: 0
+            )
+            var out = Data("3105PATCH ".utf8)
+            out.append(bplistData)
+            return .success(out)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    func export3105File(
+        for patch: zPatchItem,
+        appName: String? = nil,
+        icon: UIImage? = nil
+    ) -> Result<URL, Error> {
+        let data: Data
+        switch build3105Data(for: patch, appName: appName, icon: icon) {
+        case .success(let d):
+            data = d
+        case .failure(let err):
+            return .failure(err)
+        }
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("zPatchExports", isDirectory: true)
+
+        do {
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let rawBID = zPatchItem.normalizedBundleID(patch.bundleID)
+            let safeBID = (rawBID.isEmpty ? "patch" : rawBID)
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+            let outURL = tempDir.appendingPathComponent("\(safeBID).3105")
+
+            if fm.fileExists(atPath: outURL.path) {
+                try fm.removeItem(at: outURL)
+            }
+            try data.write(to: outURL, options: .atomic)
+
+            guard fm.fileExists(atPath: outURL.path) else {
+                return .failure(NSError(
+                    domain: "zPatch.3105",
+                    code: -23,
+                    userInfo: [NSLocalizedDescriptionKey: "Ghi file .3105 thất bại."]
+                ))
+            }
+            return .success(outURL)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func decodeAnyPackage(_ rawData: Data, fallbackName: String) throws -> zPatchEnsBundle {
+        let magic3105 = Data("3105PATCH ".utf8)
+        if rawData.starts(with: magic3105) {
+            let plistData = Data(rawData.dropFirst(magic3105.count))
+            guard let plist = try PropertyListSerialization.propertyList(
+                from: plistData,
+                options: [],
+                format: nil
+            ) as? [String: Any] else {
+                throw NSError(
+                    domain: "zPatch.3105",
+                    code: -31,
+                    userInfo: [NSLocalizedDescriptionKey: "Không đọc được bplist trong gói .3105."]
+                )
+            }
+
+            let pkgID = (plist["packageID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isProtected = (plist["isPasswordProtected"] as? Bool) ?? false
+            let wrappedKey = (plist["wrappedContentKey"] as? Data) ?? Data()
+            let encPayload = (plist["encryptedPayload"] as? Data) ?? Data()
+
+            if isProtected || !wrappedKey.isEmpty {
+                throw NSError(
+                    domain: "zPatch.3105",
+                    code: -32,
+                    userInfo: [NSLocalizedDescriptionKey: "Gói .3105 (\(pkgID.isEmpty ? fallbackName : pkgID)) được mã hóa khóa và cần mật khẩu/khóa giải mã riêng."]
+                )
+            }
+
+            guard !encPayload.isEmpty else {
+                throw NSError(
+                    domain: "zPatch.3105",
+                    code: -33,
+                    userInfo: [NSLocalizedDescriptionKey: "Gói .3105 không có dữ liệu payload."]
+                )
+            }
+
+            let bid = (plist["bundleID"] as? String) ?? (plist["bundleId"] as? String) ?? ""
+            let appName = (plist["appName"] as? String) ?? fallbackName
+            let relDest = (plist["relativeDestPath"] as? String) ?? (plist["targetFile"] as? String) ?? "Library/Cookies/Cookies.binarycookies"
+            let container = (plist["containerPath"] as? String) ?? ""
+            let srcName = (plist["sourceFileName"] as? String) ?? "payload.bin"
+
+            return zPatchEnsBundle(
+                bundleID: bid,
+                appName: appName,
+                relativeDestPath: relDest,
+                containerPath: container,
+                sourceFileName: srcName,
+                payloadBase64: encPayload.base64EncodedString(),
+                iconPNGBase64: nil,
+                isEnabled: true,
+                createdDate: Date()
+            )
+        }
+
+        return try JSONDecoder().decode(zPatchEnsBundle.self, from: rawData)
+    }
+
     @discardableResult
-    func importEnsAndApplyNow(from fileURL: URL, onLog: ((String) -> Void)? = nil) -> Result<zPatchEnsBundle, Error> {
+    func importPackageAndApplyNow(
+        from fileURL: URL,
+        preferredFormat: String = "ens",
+        onLog: ((String) -> Void)? = nil
+    ) -> Result<zPatchEnsBundle, Error> {
         let accessing = fileURL.startAccessingSecurityScopedResource()
         defer {
             if accessing { fileURL.stopAccessingSecurityScopedResource() }
@@ -718,7 +909,8 @@ extension zPatchStore {
 
         let decoded: zPatchEnsBundle
         do {
-            decoded = try JSONDecoder().decode(zPatchEnsBundle.self, from: data)
+            let fallbackName = fileURL.deletingPathExtension().lastPathComponent
+            decoded = try decodeAnyPackage(data, fallbackName: fallbackName)
         } catch {
             return .failure(error)
         }
@@ -726,9 +918,9 @@ extension zPatchStore {
         let cleanBID = zPatchItem.normalizedBundleID(decoded.bundleID)
         guard !cleanBID.isEmpty else {
             return .failure(NSError(
-                domain: "zPatch.ens",
+                domain: "zPatch.import",
                 code: -3,
-                userInfo: [NSLocalizedDescriptionKey: "Bundle ID trong file .ens trống"]
+                userInfo: [NSLocalizedDescriptionKey: "Gói patch thiếu Bundle ID đích nên không thể tự gán container."]
             ))
         }
 
@@ -741,10 +933,11 @@ extension zPatchStore {
             registerContainer(bundleID: cleanBID, containerPath: decoded.containerPath)
         }
 
+        let patchUUID = UUID()
         let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let payloadDir = docsURL
             .appendingPathComponent("zPatchCustomFiles", isDirectory: true)
-            .appendingPathComponent("ens_\(cleanBID)", isDirectory: true)
+            .appendingPathComponent(patchUUID.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: payloadDir, withIntermediateDirectories: true)
 
         let fileName = decoded.sourceFileName.isEmpty
@@ -753,13 +946,25 @@ extension zPatchStore {
         let safeFileName = fileName.isEmpty ? "payload.bin" : fileName
         let savedSourceURL = payloadDir.appendingPathComponent(safeFileName)
 
-        if let b64 = decoded.payloadBase64,
-           let payloadData = Data(base64Encoded: b64) {
-            try? payloadData.write(to: savedSourceURL, options: .atomic)
+        guard let b64 = decoded.payloadBase64,
+              let payloadData = Data(base64Encoded: b64),
+              !payloadData.isEmpty else {
+            return .failure(NSError(
+                domain: "zPatch.import",
+                code: -4,
+                userInfo: [NSLocalizedDescriptionKey: "Payload trong gói patch rỗng hoặc lỗi base64."]
+            ))
+        }
+
+        do {
+            try payloadData.write(to: savedSourceURL, options: .atomic)
+        } catch {
+            return .failure(error)
         }
 
         let relDest = decoded.relativeDestPath.isEmpty ? safeFileName : decoded.relativeDestPath
         var item = zPatchItem(
+            id: patchUUID,
             bundleID: cleanBID,
             relativeDestPath: relDest,
             sourcePath: savedSourceURL.path,
@@ -788,5 +993,10 @@ extension zPatchStore {
         }
 
         return .success(decoded)
+    }
+
+    @discardableResult
+    func importEnsAndApplyNow(from fileURL: URL, onLog: ((String) -> Void)? = nil) -> Result<zPatchEnsBundle, Error> {
+        return importPackageAndApplyNow(from: fileURL, preferredFormat: "ens", onLog: onLog)
     }
 }
