@@ -399,6 +399,21 @@ struct zPatchCustomView: View {
         return cur
     }
 
+    private var currentHeaderTitle: String {
+        let trimmedRaw = newBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedRaw.isEmpty {
+            return "Chưa chọn app"
+        }
+        if !selectedAppName.isEmpty {
+            return selectedAppName
+        }
+        let cleaned = zPatchItem.normalizedBundleID(trimmedRaw)
+        if cleaned.contains(".") {
+            return cleaned.split(separator: ".").last.map(String.init) ?? cleaned
+        }
+        return "Chưa chọn app"
+    }
+
     private var addPatchSheet: some View {
         NavigationStack {
             Form {
@@ -406,11 +421,9 @@ struct zPatchCustomView: View {
                     HStack(spacing: 10) {
                         zPatchAppIconBadge(icon: selectedAppIcon)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(selectedAppName.isEmpty
-                                 ? (newBundleID.split(separator: ".").last.map(String.init) ?? "Chưa chọn app")
-                                 : selectedAppName)
+                            Text(currentHeaderTitle)
                                 .font(.subheadline.weight(.semibold))
-                            Text(newBundleID.isEmpty ? "Nhập hoặc chọn Bundle ID" : newBundleID)
+                            Text(newBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Nhập hoặc chọn Bundle ID" : newBundleID)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -435,7 +448,7 @@ struct zPatchCustomView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    if !newBundleID.isEmpty || !newRelativeDest.isEmpty {
+                    if !newBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !newRelativeDest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         let cleanRel = sanitizeRelativeDest(newRelativeDest)
                         let preview = zPatchItem(
                             bundleID: newBundleID,
@@ -483,14 +496,25 @@ struct zPatchCustomView: View {
                 AppPickerScannerView(selectedBundleID: $newBundleID)
             }
             .onChange(of: newBundleID) { _, updatedID in
-                let cleaned = zPatchItem.normalizedBundleID(updatedID)
-                guard !cleaned.isEmpty else { return }
-                let fallbackName = cleaned.split(separator: ".").last.map(String.init) ?? cleaned
-                let resolvedName = patchStore.cachedAppName(for: cleaned) ?? fallbackName
+                let trimmedRaw = updatedID.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleaned = zPatchItem.normalizedBundleID(trimmedRaw)
+                guard !trimmedRaw.isEmpty, !cleaned.isEmpty else {
+                    selectedAppName = ""
+                    selectedAppIcon = nil
+                    return
+                }
+                if let cachedName = patchStore.cachedAppName(for: cleaned), !cachedName.isEmpty {
+                    selectedAppName = cachedName
+                } else if cleaned.contains(".") {
+                    selectedAppName = cleaned.split(separator: ".").last.map(String.init) ?? ""
+                } else {
+                    selectedAppName = ""
+                }
                 let resolvedIcon = patchStore.cachedAppIcon(for: cleaned)
-                selectedAppName = resolvedName
                 selectedAppIcon = resolvedIcon
-                patchStore.registerAppMeta(bundleID: cleaned, appName: resolvedName, icon: resolvedIcon)
+                if !selectedAppName.isEmpty {
+                    patchStore.registerAppMeta(bundleID: cleaned, appName: selectedAppName, icon: resolvedIcon)
+                }
             }
             .sheet(isPresented: $showDocumentPicker) {
                 zPatchDocumentPicker(
