@@ -56,7 +56,7 @@ private enum RunnerSandboxHelper {
                 allowRecursiveWq: true
             )
             if fd >= 0 {
-                close(fd)
+                Darwin.close(Int32(truncatingIfNeeded: fd))
                 return p
             }
         }
@@ -69,9 +69,9 @@ private enum RunnerSandboxHelper {
         var lastErrno: Int32 = EACCES
 
         for path in pathsToTry {
-            let fd = open(path, O_RDONLY)
+            let fd = Darwin.open(path, O_RDONLY)
             if fd >= 0 {
-                defer { close(fd) }
+                defer { Darwin.close(Int32(truncatingIfNeeded: fd)) }
                 var st = stat()
                 if fstat(fd, &st) == 0, st.st_size >= 0 {
                     let total = Int(st.st_size)
@@ -515,7 +515,7 @@ class ToolRunner: ObservableObject {
             _ = chflags(destPath, st.st_flags & ~UInt32(UF_IMMUTABLE))
         }
 
-        let fd = open(destPath, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+        let fd = Darwin.open(destPath, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
         guard fd >= 0 else {
             let err = errno
             throw NSError(
@@ -524,7 +524,7 @@ class ToolRunner: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "[zPatch] Ghi đè thất bại (\(destPath)): Không mở được file (errno: \(err))"]
             )
         }
-        defer { close(fd) }
+        defer { Darwin.close(Int32(truncatingIfNeeded: fd)) }
 
         let oldSize = lseek(fd, 0, SEEK_END)
         let written = data.withUnsafeBytes { ptr -> Int in
