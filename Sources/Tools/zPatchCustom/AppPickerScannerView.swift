@@ -110,6 +110,7 @@ private enum InstalledAppScanner {
         let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
         _ = wq.grantAccess(path: metaPath, requireWrite: false, allowFsgetpathFallback: true)
         if let metaData = try? Data(contentsOf: URL(fileURLWithPath: metaPath)),
+           metaData.count <= 2_000_000,
            let plist = try? PropertyListSerialization.propertyList(from: metaData, options: [], format: nil) as? [String: Any] {
             let candidates = [
                 plist["MCMMetadataIdentifier"] as? String,
@@ -140,16 +141,18 @@ private enum InstalledAppScanner {
                 let appPrefPath = (prefsDir as NSString).appendingPathComponent("\(bid).plist")
                 _ = wq.grantAccess(path: appPrefPath, requireWrite: false, allowFsgetpathFallback: true)
                 if let pData = try? Data(contentsOf: URL(fileURLWithPath: appPrefPath)),
+                   pData.count <= 2_000_000,
                    let pDict = try? PropertyListSerialization.propertyList(from: pData, options: [], format: nil) as? [String: Any] {
                     detectedName = extractNameFromPlistDict(pDict)
                 }
             }
 
             if detectedName == nil {
-                for item in prefItems.prefix(20) where item.hasSuffix(".plist") && !item.hasPrefix("com.apple.") {
+                for item in prefItems.prefix(15) where item.hasSuffix(".plist") && !item.hasPrefix("com.apple.") {
                     let pPath = (prefsDir as NSString).appendingPathComponent(item)
                     _ = wq.grantAccess(path: pPath, requireWrite: false, allowFsgetpathFallback: true)
                     if let pData = try? Data(contentsOf: URL(fileURLWithPath: pPath)),
+                       pData.count <= 2_000_000,
                        let pDict = try? PropertyListSerialization.propertyList(from: pData, options: [], format: nil) as? [String: Any],
                        let n = extractNameFromPlistDict(pDict) {
                         detectedName = n
@@ -160,34 +163,6 @@ private enum InstalledAppScanner {
         }
 
         return (detectedBID, detectedName)
-    }
-
-    private static func scanFromJITContext(into map: inout [String: ScannedAppItem]) {
-        guard let allApps = try? JITEnableContext.shared.getAllAppsInfo() as? [String: Any] else { return }
-        var dictToCache: [String: [String: Any]] = [:]
-
-        for (rawBID, rawVal) in allApps {
-            guard isValidBundleID(rawBID) else { continue }
-            var displayName: String? = nil
-            var containerStr = ""
-
-            if let info = rawVal as? [String: Any] {
-                dictToCache[rawBID] = info
-                displayName = extractNameFromPlistDict(info) ?? (info["Name"] as? String)
-                containerStr = (info["Container"] as? String) ?? ""
-            }
-
-            upsertApp(
-                into: &map,
-                bundleID: rawBID,
-                name: displayName,
-                containerPath: containerStr
-            )
-        }
-
-        if !dictToCache.isEmpty {
-            zPatchStore.shared.updateContainerCache(from: dictToCache)
-        }
     }
 
     private static func scanDataContainers(into map: inout [String: ScannedAppItem]) {
@@ -243,7 +218,6 @@ private enum InstalledAppScanner {
             )
         }
 
-        scanFromJITContext(into: &byLowerBID)
         scanDataContainers(into: &byLowerBID)
 
         for patch in store.patches {
@@ -324,127 +298,3 @@ struct AppPickerScannerView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                if canUseTypedBundleID {
-                    let cleanBID = zPatchItem.normalizedBundleID(trimmedQuery)
-                    Section {
-                        Button {
-                            selectBundleID(cleanBID, appName: nil, containerPath: "")
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Dùng Bundle ID này")
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(cleanBID)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "arrow.up.forward.app")
-                            }
-                        }
-                    }
-                }
-
-                if isLoading && apps.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Đang quét danh sách app...")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if filteredApps.isEmpty {
-                    Text("Không có app khớp. Gõ Bundle ID vào ô tìm kiếm để chọn nhanh.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(filteredApps) { app in
-                        let isSelected = bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame
-                        Button {
-                            selectBundleID(app.bundleID, appName: app.name, containerPath: app.containerPath, icon: app.icon)
-                        } label: {
-                            HStack(spacing: 12) {
-                                if let icon = app.icon {
-                                    Image(uiImage: icon)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 34, height: 34)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(app.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(app.bundleID)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(.tint)
-                                        .fontWeight(.semibold)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            .searchable(text: $searchText, prompt: "Tìm tên app hoặc nhập Bundle ID")
-            .navigationTitle("Chọn app")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Đóng") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        loadApps(forceRefresh: true)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-            }
-            .onAppear {
-                if apps.isEmpty {
-                    loadApps(forceRefresh: false)
-                }
-            }
-        }
-    }
-
-    private func selectBundleID(
-        _ selected: String,
-        appName: String?,
-        containerPath: String,
-        icon: UIImage? = nil
-    ) {
-        let clean = zPatchItem.normalizedBundleID(selected)
-        guard !clean.isEmpty else { return }
-        bundleID = clean
-        if !containerPath.isEmpty {
-            zPatchStore.shared.registerContainer(bundleID: clean, containerPath: containerPath)
-        }
-        if let appName, !appName.isEmpty {
-            zPatchStore.shared.registerAppMeta(bundleID: clean, appName: appName, icon: icon)
-        }
-        onSelectBundleID?(clean)
-        dismiss()
-    }
-
-    private func loadApps(forceRefresh: Bool) {
-        isLoading = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            let found = InstalledAppScanner.scanApps(forceRefresh: forceRefresh)
-            DispatchQueue.main.async {
-                self.apps = found
-                self.isLoading = false
-            }
-        }
-    }
-}
