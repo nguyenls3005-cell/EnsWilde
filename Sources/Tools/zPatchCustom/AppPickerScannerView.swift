@@ -4,6 +4,13 @@ import Darwin
 import ZIPFoundation
 import AirliftFFI
 
+private struct InstalledAppEntry: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let bundleID: String
+    let containerPath: String?
+}
+
 private struct ScannedAppFileEntry: Identifiable, Hashable {
     let id: String
     let relativePath: String
@@ -15,8 +22,130 @@ private struct ScannedAppFileEntry: Identifiable, Hashable {
     }
 }
 
-private enum AppPickerContainerScanner {
+private enum AppListAndContainerHelper {
     private static let fm = FileManager.default
+
+    static func scanInstalledApps() -> [InstalledAppEntry] {
+        var mapByBid: [String: InstalledAppEntry] = [:]
+
+        func upsert(name: String?, bundleID: String?, containerPath: String?) {
+            let cleanBid = zPatchItem.normalizedBundleID(bundleID ?? "")
+            guard !cleanBid.isEmpty else { return }
+
+            let trimmedName = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = trimmedName.isEmpty ? cleanBid : trimmedName
+            let normContainer = containerPath.flatMap { path -> String? in
+                let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : CSStoreEngine.normalizeVarPath(trimmed)
+            }
+
+            let key = cleanBid.lowercased()
+            if let existing = mapByBid[key] {
+                let bestName = (existing.name == existing.bundleID && displayName != cleanBid)
+                    ? displayName
+                    : existing.name
+                let bestContainer = existing.containerPath ?? normContainer
+                mapByBid[key] = InstalledAppEntry(
+                    id: existing.id,
+                    name: bestName,
+                    bundleID: existing.bundleID,
+                    containerPath: bestContainer
+                )
+            } else {
+                mapByBid[key] = InstalledAppEntry(
+                    id: cleanBid,
+                    name: displayName,
+                    bundleID: cleanBid,
+                    containerPath: normContainer
+                )
+            }
+        }
+
+        for rec in CSStoreEngine.shared.allAppRecords() {
+            let mirror = Mirror(reflecting: rec)
+            var foundName: String?
+            for child in mirror.children {
+                guard let label = child.label?.lowercased() else { continue }
+                if ["displayname", "appname", "name", "localizedname", "bundledisplayname", "title"].contains(label),
+                   let str = child.value as? String, !str.isEmpty {
+                    foundName = str
+                    break
+                }
+            }
+            upsert(
+                name: foundName,
+                bundleID: rec.bundleID,
+                containerPath: rec.dataContainerPath.isEmpty ? nil : rec.dataContainerPath
+            )
+        }
+
+        for patch in zPatchStore.shared.patches {
+            upsert(
+                name: nil,
+                bundleID: patch.bundleID,
+                containerPath: patch.cachedDestinationPath
+            )
+        }
+
+        let roots = [
+            "/private/var/mobile/Containers/Data/Application",
+            "/var/mobile/Containers/Data/Application",
+            "/private/var/containers/Data/Application"
+        ]
+        var seenUUIDs = Set<String>()
+
+        for root in roots {
+            _ = grantRead(at: root)
+            var dirs = fsHandlers.getDirPaths(root, forceRefresh: false)
+            if dirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
+                dirs = names.map { (root as NSString).appendingPathComponent($0) }
+            }
+
+            for dirPath in dirs {
+                let uuid = (dirPath as NSString).lastPathComponent.uppercased()
+                guard UUID(uuidString: uuid) != nil else { continue }
+                if seenUUIDs.contains(uuid) { continue }
+                seenUUIDs.insert(uuid)
+
+                var detectedBid: String?
+                if let xattrBid = getBIDFromXattr(URL(fileURLWithPath: dirPath)), !xattrBid.isEmpty {
+                    detectedBid = xattrBid
+                }
+
+                let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+                if detectedBid == nil,
+                   let data = try? readDataSafe(at: metaPath),
+                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                   let mcmBid = plist["MCMMetadataIdentifier"] as? String, !mcmBid.isEmpty {
+                    detectedBid = mcmBid
+                }
+
+                var detectedName: String?
+                if let bid = detectedBid {
+                    let prefsDir = (dirPath as NSString).appendingPathComponent("Library/Preferences")
+                    let appPrefs = (prefsDir as NSString).appendingPathComponent("\(bid).plist")
+                    if grantRead(at: appPrefs),
+                       let pData = try? readDataSafe(at: appPrefs),
+                       let pDict = try? PropertyListSerialization.propertyList(from: pData, options: [], format: nil) as? [String: Any] {
+                        for key in ["CFBundleDisplayName", "CFBundleName", "AppName", "DisplayName"] {
+                            if let s = pDict[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                detectedName = s
+                                break
+                            }
+                        }
+                    }
+                }
+
+                if let bid = detectedBid {
+                    upsert(name: detectedName, bundleID: bid, containerPath: dirPath)
+                }
+            }
+        }
+
+        return mapByBid.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
 
     static func resolveContainerDirectory(for rawBundleOrUUID: String, preferredRelPath: String = "") -> String? {
         let trimmed = rawBundleOrUUID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -219,7 +348,113 @@ private enum AppPickerContainerScanner {
     }
 }
 
-struct AppPickerScannerView: View {
+// MARK: - 1. Chỉ quét app (chọn từ danh sách)
+
+struct AppListPickerOnlyView: View {
+    @Binding var selectedBundleID: String
+    var onSelectApp: ((String, String) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var apps: [InstalledAppEntry] = []
+    @State private var searchText: String = ""
+    @State private var isLoading: Bool = false
+
+    private var filteredApps: [InstalledAppEntry] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return apps }
+        return apps.filter {
+            $0.name.lowercased().contains(q) || $0.bundleID.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isLoading && apps.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Đang quét danh sách app...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if filteredApps.isEmpty {
+                    Text("Không có app nào khớp tìm kiếm")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(filteredApps) { app in
+                        let isSelected = selectedBundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame
+                        Button {
+                            selectedBundleID = app.bundleID
+                            if let cPath = app.containerPath, !cPath.isEmpty {
+                                zPatchStore.shared.registerContainer(bundleID: app.bundleID, containerPath: cPath)
+                            }
+                            onSelectApp?(app.bundleID, app.name)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(app.bundleID)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                        .fontWeight(.semibold)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "Tìm tên app hoặc Bundle ID")
+            .navigationTitle("Chọn app")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Đóng") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        reloadApps()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .onAppear {
+                if apps.isEmpty {
+                    reloadApps()
+                }
+            }
+        }
+    }
+
+    private func reloadApps() {
+        isLoading = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = AppListAndContainerHelper.scanInstalledApps()
+            DispatchQueue.main.async {
+                self.apps = found
+                self.isLoading = false
+            }
+        }
+    }
+}
+
+// MARK: - 2. Tạo patch
+
+struct CreatePatchView: View {
     @Binding var bundleID: String
     @Binding var relativeDestPath: String
     @Binding var sourcePath: String
@@ -228,44 +463,17 @@ struct AppPickerScannerView: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    @State private var showAppListSheet = false
     @State private var resolvedContainerPath: String = ""
     @State private var scannedFiles: [ScannedAppFileEntry] = []
     @State private var fileSearchText: String = ""
     @State private var isScanningFiles = false
-    @State private var scanStatusText: String = "Nhập Bundle ID/UUID rồi bấm Quét file"
+    @State private var scanStatusText: String = "Nhập Bundle ID/UUID hoặc bấm Chọn app để quét file"
 
     @State private var showFileImporter = false
     @State private var showEnsImporter = false
     @State private var statusBanner: String?
     @State private var isErrorBanner = false
-
-    init(
-        bundleID: Binding<String> = .constant(""),
-        relativeDestPath: Binding<String> = .constant(""),
-        sourcePath: Binding<String> = .constant(""),
-        onSavePatch: (() -> Void)? = nil,
-        onSelectBundleID: ((String) -> Void)? = nil
-    ) {
-        self._bundleID = bundleID
-        self._relativeDestPath = relativeDestPath
-        self._sourcePath = sourcePath
-        self.onSavePatch = onSavePatch
-        self.onSelectBundleID = onSelectBundleID
-    }
-
-    init(
-        selectedBundleID: Binding<String>,
-        relativeDestPath: Binding<String> = .constant(""),
-        sourcePath: Binding<String> = .constant(""),
-        onSavePatch: (() -> Void)? = nil,
-        onSelectBundleID: ((String) -> Void)? = nil
-    ) {
-        self._bundleID = selectedBundleID
-        self._relativeDestPath = relativeDestPath
-        self._sourcePath = sourcePath
-        self.onSavePatch = onSavePatch
-        self.onSelectBundleID = onSelectBundleID
-    }
 
     private var filteredFiles: [ScannedAppFileEntry] {
         let q = fileSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -277,9 +485,16 @@ struct AppPickerScannerView: View {
         NavigationStack {
             Form {
                 Section(header: Text("1. Bundle ID / UUID & Quét file đích")) {
-                    TextField("Bundle ID (vd: com.lemon.lvoverseas) hoặc UUID", text: $bundleID)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    HStack {
+                        TextField("Bundle ID (vd: com.lemon.lvoverseas) hoặc UUID", text: $bundleID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        Button("Chọn app") {
+                            showAppListSheet = true
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
 
                     TextField("Đường dẫn file đích (vd: Library/Cookies/Cookies.binarycookies)", text: $relativeDestPath)
                         .textInputAutocapitalization(.never)
@@ -392,7 +607,7 @@ struct AppPickerScannerView: View {
                     } label: {
                         HStack {
                             Spacer()
-                            Text("Lưu & Áp dụng ngay")
+                            Text("Tạo & Lưu")
                                 .font(.headline)
                             Spacer()
                         }
@@ -400,11 +615,18 @@ struct AppPickerScannerView: View {
                     .disabled(bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .navigationTitle("AppPickerScannerView")
+            .navigationTitle("Tạo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Đóng") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showAppListSheet) {
+                AppListPickerOnlyView(selectedBundleID: $bundleID) { bid, _ in
+                    statusBanner = "Đã chọn Bundle ID: \(bid)"
+                    isErrorBanner = false
+                    scanContainerFiles()
                 }
             }
             .fileImporter(
@@ -421,11 +643,6 @@ struct AppPickerScannerView: View {
             ) { result in
                 handlePickedFile(result: result, isEnsImport: true)
             }
-            .onAppear {
-                if !bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scannedFiles.isEmpty {
-                    scanContainerFiles()
-                }
-            }
         }
     }
 
@@ -438,7 +655,7 @@ struct AppPickerScannerView: View {
         let relHint = relativeDestPath
 
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let dir = AppPickerContainerScanner.resolveContainerDirectory(for: raw, preferredRelPath: relHint) else {
+            guard let dir = AppListAndContainerHelper.resolveContainerDirectory(for: raw, preferredRelPath: relHint) else {
                 DispatchQueue.main.async {
                     self.isScanningFiles = false
                     self.resolvedContainerPath = ""
@@ -448,7 +665,7 @@ struct AppPickerScannerView: View {
                 return
             }
 
-            let files = AppPickerContainerScanner.scanFiles(in: dir)
+            let files = AppListAndContainerHelper.scanFiles(in: dir)
             let normBid = zPatchItem.normalizedBundleID(raw)
             if !normBid.isEmpty {
                 zPatchStore.shared.registerContainer(bundleID: normBid, containerPath: dir)
@@ -482,7 +699,7 @@ struct AppPickerScannerView: View {
                 if FileManager.default.fileExists(atPath: localDest.path) {
                     try FileManager.default.removeItem(at: localDest)
                 }
-                let data = try AppPickerContainerScanner.readDataSafe(at: pickedURL.path)
+                let data = try AppListAndContainerHelper.readDataSafe(at: pickedURL.path)
                 try data.write(to: localDest, options: .atomic)
                 sourcePath = localDest.path
 
@@ -579,5 +796,53 @@ struct AppPickerScannerView: View {
         onSelectBundleID?(normBid)
         onSavePatch?()
         dismiss()
+    }
+}
+
+// MARK: - Wrapper tương thích tên cũ AppPickerScannerView
+
+struct AppPickerScannerView: View {
+    @Binding var bundleID: String
+    @Binding var relativeDestPath: String
+    @Binding var sourcePath: String
+    var onSavePatch: (() -> Void)? = nil
+    var onSelectBundleID: ((String) -> Void)? = nil
+
+    init(
+        bundleID: Binding<String> = .constant(""),
+        relativeDestPath: Binding<String> = .constant(""),
+        sourcePath: Binding<String> = .constant(""),
+        onSavePatch: (() -> Void)? = nil,
+        onSelectBundleID: ((String) -> Void)? = nil
+    ) {
+        self._bundleID = bundleID
+        self._relativeDestPath = relativeDestPath
+        self._sourcePath = sourcePath
+        self.onSavePatch = onSavePatch
+        self.onSelectBundleID = onSelectBundleID
+    }
+
+    init(
+        selectedBundleID: Binding<String>,
+        relativeDestPath: Binding<String> = .constant(""),
+        sourcePath: Binding<String> = .constant(""),
+        onSavePatch: (() -> Void)? = nil,
+        onSelectBundleID: ((String) -> Void)? = nil
+    ) {
+        self._bundleID = selectedBundleID
+        self._relativeDestPath = relativeDestPath
+        self._sourcePath = sourcePath
+        self.onSavePatch = onSavePatch
+        self.onSelectBundleID = onSelectBundleID
+    }
+
+    var body: some View {
+        CreatePatchView(
+            bundleID: $bundleID,
+            relativeDestPath: $relativeDestPath,
+            sourcePath: $sourcePath,
+            onSavePatch: onSavePatch,
+            onSelectBundleID: onSelectBundleID
+        )
     }
 }
