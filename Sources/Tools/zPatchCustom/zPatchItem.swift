@@ -853,11 +853,11 @@ extension zPatchStore {
         var out = Data(count: keyLength)
         let status = out.withUnsafeMutableBytes { outBytes -> CCCryptorStatus in
             guard let outPtr = outBytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                return kCCMemoryFailure
+                return CCCryptorStatus(kCCMemoryFailure)
             }
             return salt.withUnsafeBytes { saltBytes in
                 guard let saltPtr = saltBytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                    return kCCMemoryFailure
+                    return CCCryptorStatus(kCCMemoryFailure)
                 }
                 return passData.withUnsafeBytes { passBytes in
                     let passPtr = passBytes.baseAddress?.assumingMemoryBound(to: Int8.self)
@@ -893,7 +893,6 @@ extension zPatchStore {
         if let kekData = derivePBKDF2Key(password: password, salt: saltToUse, iterations: iterCount, keyLength: 32) {
             let kek = SymmetricKey(data: kekData)
 
-            // Kiểm tra keyFingerprint nếu có (SHA256 hex hoặc prefix)
             if !pkg.keyFingerprint.isEmpty {
                 let digestHex = SHA256.hash(data: kekData).map { String(format: "%02x", $0) }.joined()
                 let fpLower = pkg.keyFingerprint.lowercased()
@@ -906,7 +905,6 @@ extension zPatchStore {
                 }
             }
 
-            // Trường hợp wrappedContentKey là AES-GCM sealedBox (nonce 12B + ciphertext + tag 16B)
             let contentKeyData: Data
             if pkg.wrappedContentKey.count >= 28,
                let sealedWrap = try? AES.GCM.SealedBox(combined: pkg.wrappedContentKey),
