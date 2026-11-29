@@ -43,7 +43,7 @@ class ToolRunner: ObservableObject {
         return result.joined(separator: "/")
     }
 
-    /// Chuẩn hóa đường dẫn tuyệt đối đầy đủ nếu bị ghép lặp đuôi (vd: .../UUID/Library/Cookies/Library/Cookies/file)
+    /// Chuẩn hóa đường dẫn tuyệt đối đầy đủ nếu bị ghép lặp đuôi
     static func normalizeFullDestinationPath(_ fullPath: String) -> String {
         let std = (fullPath as NSString).standardizingPath
         let parts = std.components(separatedBy: "/")
@@ -151,7 +151,6 @@ class ToolRunner: ObservableObject {
         }
     }
 
-    /// Ghi đè trực tiếp các file của zPatch bằng pwrite + F_FULLFSYNC (tránh lỗi .tmp của .atomic và tránh lặp đường dẫn)
     private func applyZPatchDirectly(store: zPatchStore, onLog: @escaping (String) -> Void) throws {
         let fm = FileManager.default
         let activePatches = store.patches.filter { $0.isEnabled || $0.pendingRevert }
@@ -168,8 +167,7 @@ class ToolRunner: ObservableObject {
             let cleanRel = Self.normalizeRelativePath(patch.relativeDestPath)
             patch.relativeDestPath = cleanRel
 
-            // Tìm container của app
-            let containerPath = resolveContainerPath(for: patch)
+            let containerPath = resolveContainerPath(for: patch, onLog: onLog)
             guard !containerPath.isEmpty else {
                 throw NSError(
                     domain: "zPatchCustom",
@@ -191,7 +189,7 @@ class ToolRunner: ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey: "[zPatch] Không có file backup để Revert cho \(patch.bundleID)"]
                     )
                 }
-                let backupData = try Data(contentsOf: URL(fileURLWithPath: backupPath))
+                let backupData = try SandboxFileReader.readData(at: backupPath)
                 try overwriteFileViaPwrite(data: backupData, destPath: destPath, destDir: destDir)
                 patch.pendingRevert = false
                 store.patches[idx] = patch
@@ -199,19 +197,16 @@ class ToolRunner: ObservableObject {
                 continue
             }
 
-            guard !patch.sourcePath.isEmpty, fm.fileExists(atPath: patch.sourcePath) else {
+            guard !patch.sourcePath.isEmpty else {
                 throw NSError(
                     domain: "zPatchCustom",
                     code: -53,
-                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] File nguồn không tồn tại: \(patch.sourcePath)"]
+                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Chưa chọn file nguồn cho \(patch.bundleID)"]
                 )
             }
 
-            // Tạo backup lần đầu nếu chưa có
-            if !patch.hasInitialBackup, fm.fileExists(atPath: destPath) {
-                _ = wq.grantAccess(path: destDir, requireWrite: false, allowFsgetpathFallback: true)
-                _ = wq.grantAccess(path: destPath, requireWrite: false, allowFsgetpathFallback: true)
-                if let origData = try? Data(contentsOf: URL(fileURLWithPath: destPath)) {
+            if !patch.hasInitialBackup {
+                if let origData = try? SandboxFileReader.readData(at: destPath), !origData.isEmpty {
                     let backupDir = URL.documentsDirectory.appendingPathComponent("zPatchBackups", isDirectory: true)
                     try? fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
                     let backupURL = backupDir.appendingPathComponent("\(patch.id.uuidString)_backup.bin")
@@ -221,7 +216,7 @@ class ToolRunner: ObservableObject {
                 }
             }
 
-            let sourceData = try Data(contentsOf: URL(fileURLWithPath: patch.sourcePath))
+            let sourceData = try SandboxFileReader.readData(at: patch.sourcePath)
             try overwriteFileViaPwrite(data: sourceData, destPath: destPath, destDir: destDir)
             store.patches[idx] = patch
             onLog("[zPatch] Ghi đè thành công: \(destPath)")
@@ -231,31 +226,118 @@ class ToolRunner: ObservableObject {
         store.savePatches()
     }
 
-    private func resolveContainerPath(for patch: zPatchItem) -> String {
-        let bid = zPatchItem.normalizedBundleID(patch.bundleID)
-        // 1. Kiểm tra nếu bundleID thực chất là UUID thư mục container
-        if UUID(uuidString: bid) != nil {
-            let candidate = "/private/var/mobile/Containers/Data/Application/\(bid)"
-            return candidate
+    private func resolveContainerPath(for patch: zPatchItem, onLog: @escaping (String) -> Void) -> String {
+        let rawInput = patch.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Đường dẫn đầy đủ
+        if rawInput.hasPrefix("/") {
+            let norm = Self.normalizeFullDestinationPath(rawInput)
+            let comps = norm.components(separatedBy: "/")
+            if let appIdx = comps.firstIndex(of: "Application"), appIdx + 1 < comps.count {
+                let uuid = comps[appIdx + 1]
+                if UUID(uuidString: uuid) != nil {
+                    return "/private/var/mobile/Containers/Data/Application/\(uuid)"
+                }
+            }
         }
-        // 2. Lấy từ cachedDestinationPath nếu đã có đường dẫn UUID hợp lệ
+
+        let bid = zPatchItem.normalizedBundleID(rawInput)
+
+        // 2. UUID container trực tiếp
+        if UUID(uuidString: bid) != nil {
+            return "/private/var/mobile/Containers/Data/Application/\(bid.uppercased())"
+        }
+
+        // 3. Cache đường dẫn đích cũ
         if let cached = patch.cachedDestinationPath, !cached.isEmpty {
             let norm = Self.normalizeFullDestinationPath(cached)
             let comps = norm.components(separatedBy: "/")
             if let appIdx = comps.firstIndex(of: "Application"), appIdx + 1 < comps.count {
                 let uuid = comps[appIdx + 1]
                 if UUID(uuidString: uuid) != nil {
-                    return comps[0...(appIdx + 1)].joined(separator: "/")
+                    return "/private/var/mobile/Containers/Data/Application/\(uuid)"
                 }
             }
         }
-        // 3. Tìm qua CSStoreEngine
+
+        // 4. Tra cứu qua CSStoreEngine
         if let rec = CSStoreEngine.shared.allAppRecords().first(where: {
             zPatchItem.normalizedBundleID($0.bundleID).caseInsensitiveCompare(bid) == .orderedSame && !$0.dataContainerPath.isEmpty
         }) {
             return CSStoreEngine.normalizeVarPath(rec.dataContainerPath)
         }
+
+        // 5. Dò trực tiếp trên thư mục Data/Application
+        if !bid.isEmpty {
+            onLog("[zPatch] Đang dò container cho \(bid)...")
+            if let foundPath = findDataContainerByScanningMetadata(targetBundleID: bid, relativeDestPath: patch.relativeDestPath) {
+                zPatchStore.shared.registerContainer(bundleID: bid, containerPath: foundPath)
+                onLog("[zPatch] Đã tìm thấy container: \(foundPath)")
+                return foundPath
+            }
+        }
+
         return ""
+    }
+
+    private func findDataContainerByScanningMetadata(targetBundleID: String, relativeDestPath: String) -> String? {
+        let fm = FileManager.default
+        let roots = [
+            "/private/var/mobile/Containers/Data/Application",
+            "/var/mobile/Containers/Data/Application",
+            "/private/var/containers/Data/Application"
+        ]
+
+        let cleanRel = Self.normalizeRelativePath(relativeDestPath)
+        var fallbackByPreferenceMatch: String?
+
+        for root in roots {
+            _ = SandboxFileReader.grantReadAccess(for: root)
+            var subDirs = fsHandlers.getDirPaths(root, forceRefresh: true)
+            if subDirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
+                subDirs = names.map { (root as NSString).appendingPathComponent($0) }
+            }
+            guard !subDirs.isEmpty else { continue }
+
+            for dirPath in subDirs {
+                let uuid = (dirPath as NSString).lastPathComponent
+                guard UUID(uuidString: uuid) != nil else { continue }
+
+                if let xattrBid = getBIDFromXattr(URL(fileURLWithPath: dirPath)) {
+                    let normXattr = zPatchItem.normalizedBundleID(xattrBid)
+                    if normXattr.caseInsensitiveCompare(targetBundleID) == .orderedSame {
+                        return dirPath
+                    }
+                }
+
+                let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+                if let metaData = try? SandboxFileReader.readData(at: metaPath),
+                   let plist = try? PropertyListSerialization.propertyList(from: metaData, options: [], format: nil) as? [String: Any],
+                   let mcmBid = plist["MCMMetadataIdentifier"] as? String {
+                    let normMcm = zPatchItem.normalizedBundleID(mcmBid)
+                    if normMcm.caseInsensitiveCompare(targetBundleID) == .orderedSame {
+                        return dirPath
+                    }
+                }
+
+                let prefPlistPath = (dirPath as NSString).appendingPathComponent("Library/Preferences/\(targetBundleID).plist")
+                if SandboxFileReader.grantReadAccess(for: prefPlistPath) != nil,
+                   (fm.fileExists(atPath: prefPlistPath) || (try? SandboxFileReader.readData(at: prefPlistPath)) != nil) {
+                    if cleanRel.isEmpty {
+                        return dirPath
+                    }
+                    let probeDest = (dirPath as NSString).appendingPathComponent(cleanRel)
+                    let probeDir = (probeDest as NSString).deletingLastPathComponent
+                    _ = SandboxFileReader.grantReadAccess(for: probeDir)
+                    if fm.fileExists(atPath: probeDest) || fm.fileExists(atPath: probeDir) {
+                        return dirPath
+                    }
+                    fallbackByPreferenceMatch = dirPath
+                }
+            }
+        }
+
+        return fallbackByPreferenceMatch
     }
 
     private func overwriteFileViaPwrite(data: Data, destPath: String, destDir: String) throws {

@@ -10,33 +10,55 @@ struct ThemeRepository: Codable, Identifiable {
     var jsonURL: URL? { URL(string: url) }
 }
 
-struct RemoteTheme: Identifiable {
+struct RemoteTheme: Identifiable, Hashable {
+    let itemID: Int?
+    let category: String
     let name: String
-    let description: String
+    let caption: String
     let url: String
+    let icon: String
     let preview: String
     let authors: String
+    let bundleID: String
+    let targetFile: String
     let baseURL: String
-    var id: String { url }
 
-    // ⚡ FIX: handle absolute URL + leading "/"
-    var fullURL: URL? {
-        if url.hasPrefix("http://") || url.hasPrefix("https://") {
-            return URL(string: url)
+    var id: String { "\(category.lowercased())_\(url)_\(name)" }
+
+    var normalizedCategoryKey: String {
+        let trimmed = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "passcode" : trimmed.lowercased()
+    }
+
+    var displayCategory: String {
+        let trimmed = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Passcode" : trimmed
+    }
+
+    var isEnsPackage: Bool {
+        url.lowercased().hasSuffix(".ens") || !bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func resolveRelative(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return URL(string: trimmed)
         }
         let clean = baseURL.hasSuffix("/") ? baseURL : baseURL + "/"
-        let relPath = url.hasPrefix("/") ? String(url.dropFirst()) : url
+        let relPath = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
         return URL(string: clean + relPath)
     }
 
-    var previewURL: URL? {
-        if preview.hasPrefix("http://") || preview.hasPrefix("https://") {
-            return URL(string: preview)
-        }
-        let clean = baseURL.hasSuffix("/") ? baseURL : baseURL + "/"
-        let relPath = preview.hasPrefix("/") ? String(preview.dropFirst()) : preview
-        return URL(string: clean + relPath)
-    }
+    var fullURL: URL? { resolveRelative(url) }
+    var iconURL: URL? { resolveRelative(icon.isEmpty ? preview : icon) }
+    var previewURL: URL? { resolveRelative(preview) }
+}
+
+struct RemoteCategorySection: Identifiable {
+    let id: String
+    let title: String
+    let items: [RemoteTheme]
 }
 
 @MainActor
@@ -46,18 +68,17 @@ class ThemeStoreManager: ObservableObject {
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var downloadingThemes: Set<String> = []
-    @Published var downloadProgress: [String: Double] = [:]   // ⚡ NEW: progress %
+    @Published var downloadProgress: [String: Double] = [:]
     @Published var selectedRepository: ThemeRepository?
 
     private static let defaultRepoURL = "https://raw.githubusercontent.com/nguyenls3005-cell/EnsWilde-Repository/main/themes.json"
     private static let defaultRepoName = "EnsWilde Repository"
     private let savedReposKey = "enswilde.themeStoreRepos.v4"
 
-    // ⚡ Session cấu hình cho download nhanh + timeout hợp lý
     private static let downloadSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 300      // 5 phút cho file lớn
+        config.timeoutIntervalForResource = 300
         config.waitsForConnectivity = true
         config.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: config)
@@ -69,6 +90,26 @@ class ThemeStoreManager: ObservableObject {
         loadSavedRepos()
         if needsReset() {
             Task { await bootstrapDefault() }
+        }
+    }
+
+    var categorizedSections: [RemoteCategorySection] {
+        var orderKeys: [String] = []
+        var titleMap: [String: String] = [:]
+        var grouped: [String: [RemoteTheme]] = [:]
+
+        for item in remoteThemes {
+            let key = item.normalizedCategoryKey
+            if !orderKeys.contains(key) {
+                orderKeys.append(key)
+                titleMap[key] = item.displayCategory
+            }
+            grouped[key, default: []].append(item)
+        }
+
+        return orderKeys.compactMap { key in
+            guard let list = grouped[key], !list.isEmpty else { return nil }
+            return RemoteCategorySection(id: key, title: titleMap[key] ?? key, items: list)
         }
     }
 
@@ -271,17 +312,37 @@ class ThemeStoreManager: ObservableObject {
             else if let p = d["packages"] as? [[String: Any]] { arr = p }
         }
         return arr.compactMap { dict in
+            let itemID = dict["id"] as? Int
+            let category = (dict["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Passcode"
             let name = dict["name"] as? String ?? "Unknown"
-            let desc = (dict["description"] as? String) ?? (dict["summary"] as? String) ?? ""
+            let caption = (dict["caption"] as? String)
+                ?? (dict["description"] as? String)
+                ?? (dict["summary"] as? String)
+                ?? ""
             let url = (dict["url"] as? String) ?? (dict["download"] as? String) ?? ""
-            let preview = (dict["preview"] as? String) ?? (dict["icon"] as? String) ?? ""
+            let icon = (dict["icon"] as? String) ?? ""
+            let preview = (dict["preview"] as? String) ?? ""
             let authors = (dict["authors"] as? String) ?? (dict["author"] as? String) ?? "Unknown"
+            let bundleID = (dict["bundleID"] as? String) ?? (dict["bundleId"] as? String) ?? ""
+            let targetFile = (dict["targetFile"] as? String) ?? (dict["target"] as? String) ?? ""
             guard !url.isEmpty else { return nil }
-            return RemoteTheme(name: name, description: desc, url: url, preview: preview, authors: authors, baseURL: baseURL)
+            return RemoteTheme(
+                itemID: itemID,
+                category: category.isEmpty ? "Passcode" : category,
+                name: name,
+                caption: caption,
+                url: url,
+                icon: icon,
+                preview: preview,
+                authors: authors,
+                bundleID: bundleID,
+                targetFile: targetFile,
+                baseURL: baseURL
+            )
         }
     }
 
-    // MARK: - Download + Import ⚡ Retry + recursive extract
+    // MARK: - Download + Import (Hỗ trợ cả Passcode Theme lẫn gói .ens)
     func downloadAndImportTheme(_ theme: RemoteTheme, themeStore: PasscodeThemeStore) async throws {
         guard let downloadURL = theme.fullURL else { throw ThemeStoreError.invalidURL }
         downloadingThemes.insert(theme.id)
@@ -290,6 +351,8 @@ class ThemeStoreManager: ObservableObject {
             downloadingThemes.remove(theme.id)
             downloadProgress.removeValue(forKey: theme.id)
         }
+
+        let ext = downloadURL.pathExtension.isEmpty ? (theme.isEnsPackage ? "ens" : "zip") : downloadURL.pathExtension
 
         var lastError: Error?
         var downloadedURL: URL?
@@ -302,13 +365,12 @@ class ThemeStoreManager: ObservableObject {
                                   userInfo: [NSLocalizedDescriptionKey: "Server trả HTTP \(http.statusCode)"])
                 }
                 let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-                if size < 1024 {
+                if size < 16 {
                     throw NSError(domain: "ThemeStore", code: -1,
-                                  userInfo: [NSLocalizedDescriptionKey: "File tải về quá nhỏ (\(size) bytes) — có thể là lỗi server."])
+                                  userInfo: [NSLocalizedDescriptionKey: "File tải về rỗng (\(size) bytes) -- kiểm tra lại link trên Repo."])
                 }
 
-                // 🔥 FIX: Copy file ra temp an toàn vì file từ URLSession có thể bị xoá bất cứ lúc nào
-                let safeURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).zip")
+                let safeURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
                 try? FileManager.default.removeItem(at: safeURL)
                 try FileManager.default.copyItem(at: url, to: safeURL)
 
@@ -328,14 +390,50 @@ class ThemeStoreManager: ObservableObject {
         }
 
         defer { try? FileManager.default.removeItem(at: srcURL) }
-        try await importThemeDirectly(from: srcURL, name: theme.name, store: themeStore)
+
+        if theme.isEnsPackage || ext.lowercased() == "ens" {
+            try importEnsPackage(from: srcURL, item: theme)
+        } else {
+            try await importThemeDirectly(from: srcURL, name: theme.name, store: themeStore)
+        }
     }
 
-    // ⚡ FIX: Đẩy việc giải nén ra Background Thread để không đơ UI
+    private func importEnsPackage(from sourceURL: URL, item: RemoteTheme) throws {
+        let store = zPatchStore.shared
+        store.ensureLoaded()
+
+        switch store.importEnsAndApplyNow(from: sourceURL) {
+        case .success(let imported):
+            let cleanBundle = zPatchItem.normalizedBundleID(
+                item.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? imported.bundleID : item.bundleID
+            )
+            if !cleanBundle.isEmpty {
+                store.registerAppMeta(bundleID: cleanBundle, appName: item.name, icon: nil)
+            }
+            for idx in store.patches.indices {
+                if !cleanBundle.isEmpty && store.patches[idx].bundleID.isEmpty {
+                    store.patches[idx].bundleID = cleanBundle
+                }
+                let rawRel = item.targetFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? store.patches[idx].relativeDestPath
+                    : item.targetFile
+                store.patches[idx].relativeDestPath = ToolRunner.normalizeRelativePath(rawRel)
+                store.patches[idx].cachedDestinationPath = store.patches[idx].fastPreviewPath
+            }
+            store.isTweakEnabled = true
+            store.pendingApply = true
+            store.savePatches()
+            UserDefaults.standard.set(true, forKey: "ShowApplyTab")
+
+        case .failure(let err):
+            throw err
+        }
+    }
+
     private func importThemeDirectly(from sourceURL: URL, name: String, store: PasscodeThemeStore) async throws {
         let newTheme = PasscodeTheme(name: name)
         let folder = newTheme.themeFolderURL
-        
+
         let finalTheme = try await Task.detached(priority: .userInitiated) { () -> PasscodeTheme in
             try? FileManager.default.removeItem(at: folder)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -372,12 +470,10 @@ class ThemeStoreManager: ObservableObject {
             if detected == .big { t.keySize = .big }
             return t
         }.value
-        
-        // Thêm vào Store ở Main Thread
+
         store.addTheme(finalTheme)
     }
 
-    // 🔥 FIX: Thêm hàm static để chạy được ở Background Thread
     nonisolated private static func detectSizeFromZIPStatic(at zipURL: URL) -> PasscodeTheme.DetectedSize {
         do {
             let archive = try Archive(url: zipURL, accessMode: .read)
@@ -390,7 +486,6 @@ class ThemeStoreManager: ObservableObject {
         } catch { return .unknown }
     }
 
-    // Giữ nguyên để tránh break code khác (deprecated)
     @available(*, deprecated, message: "Dùng PasscodeThemeViewModel.extractImagesRecursively")
     private func extractImagesFromTelephonySubfolder(themeFolder: URL) throws {
         let fm = FileManager.default
