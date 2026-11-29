@@ -480,15 +480,17 @@ struct zPatchCustomView: View {
                 }
             }
             .sheet(isPresented: $showAppPicker) {
-                AppPickerScannerView(
-                    selectedBundleID: $newBundleID,
-                    relativeDestPath: $newRelativeDest,
-                    sourcePath: $newSourcePath
-                ) { picked in
-                    selectedAppName = picked.name
-                    selectedAppIcon = picked.icon
-                    patchStore.registerAppMeta(bundleID: picked.bundleID, appName: picked.name, icon: picked.icon)
-                }
+                AppPickerScannerView(selectedBundleID: $newBundleID)
+            }
+            .onChange(of: newBundleID) { _, updatedID in
+                let cleaned = zPatchItem.normalizedBundleID(updatedID)
+                guard !cleaned.isEmpty else { return }
+                let fallbackName = cleaned.split(separator: ".").last.map(String.init) ?? cleaned
+                let resolvedName = patchStore.cachedAppName(for: cleaned) ?? fallbackName
+                let resolvedIcon = patchStore.cachedAppIcon(for: cleaned)
+                selectedAppName = resolvedName
+                selectedAppIcon = resolvedIcon
+                patchStore.registerAppMeta(bundleID: cleaned, appName: resolvedName, icon: resolvedIcon)
             }
             .sheet(isPresented: $showDocumentPicker) {
                 zPatchDocumentPicker(
