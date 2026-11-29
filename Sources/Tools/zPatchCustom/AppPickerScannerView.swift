@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import Darwin
 import UIKit
 import AirliftFFI
 
@@ -14,32 +15,36 @@ private struct ScannedAppItem: Identifiable, Hashable {
 
 private enum InstalledAppScanner {
     private static let fm = FileManager.default
+    private static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
     private static let dataContainerRoots = [
         "/var/mobile/Containers/Data/Application",
         "/private/var/mobile/Containers/Data/Application"
     ]
     private static var sessionCache: [ScannedAppItem]?
 
-    private static func resolveProviderPointer() -> UnsafeMutablePointer<IdeviceProviderHandle>? {
-        if let sym = dlsym(RTLD_DEFAULT, "gIdeviceProvider") ?? dlsym(RTLD_DEFAULT, "ideviceProvider") {
-            let ptr = sym.assumingMemoryBound(to: UnsafeMutablePointer<IdeviceProviderHandle>?.self).pointee
-            if ptr != nil { return ptr }
+    private static func resolveProviderPointer() -> UnsafeMutableRawPointer? {
+        guard let rtld = rtldDefault else { return nil }
+        for symName in ["gIdeviceProvider", "ideviceProvider", "providerHandle"] {
+            if let sym = dlsym(rtld, symName) {
+                let ptr = sym.assumingMemoryBound(to: UnsafeMutableRawPointer?.self).pointee
+                if ptr != nil { return ptr }
+            }
         }
         return nil
     }
 
     private static func queryAppListDictionaries() -> [[String: String]] {
         var dicts: [[String: String]] = []
-        guard let provider = resolveProviderPointer() else { return dicts }
+        guard let rtld = rtldDefault,
+              let provider = resolveProviderPointer() else { return dicts }
 
         typealias ListFn = @convention(c) (
-            UnsafeMutablePointer<IdeviceProviderHandle>?,
+            UnsafeMutableRawPointer?,
             AutoreleasingUnsafeMutablePointer<NSString?>?
         ) -> NSDictionary?
 
-        let fnNames = ["list_all_apps", "list_installed_apps", "list_hidden_system_apps"]
-        for name in fnNames {
-            guard let sym = dlsym(RTLD_DEFAULT, name) else { continue }
+        for fnName in ["list_all_apps", "list_installed_apps", "list_hidden_system_apps"] {
+            guard let sym = dlsym(rtld, fnName) else { continue }
             let fn = unsafeBitCast(sym, to: ListFn.self)
             var errStr: NSString?
             if let rawDict = fn(provider, &errStr) as? [AnyHashable: Any] {
@@ -60,11 +65,12 @@ private enum InstalledAppScanner {
     }
 
     private static func queryAppIcon(bundleID: String) -> UIImage? {
-        guard let provider = resolveProviderPointer(),
-              let sym = dlsym(RTLD_DEFAULT, "getAppIcon") else { return nil }
+        guard let rtld = rtldDefault,
+              let provider = resolveProviderPointer(),
+              let sym = dlsym(rtld, "getAppIcon") else { return nil }
 
         typealias IconFn = @convention(c) (
-            UnsafeMutablePointer<IdeviceProviderHandle>?,
+            UnsafeMutableRawPointer?,
             NSString?,
             AutoreleasingUnsafeMutablePointer<NSString?>?
         ) -> UIImage?
@@ -118,7 +124,7 @@ private enum InstalledAppScanner {
         var byLowerBID: [String: ScannedAppItem] = [:]
         var uuidToRecord: [String: (bid: String, name: String, containerPath: String)] = [:]
 
-        // 1. Nạp từ applist.h (list_all_apps / list_installed_apps / list_hidden_system_apps)
+        // 1. Từ applist (nếu có provider pointer tại runtime)
         for dict in queryAppListDictionaries() {
             for (rawBID, rawName) in dict {
                 let cleanBID = zPatchItem.normalizedBundleID(rawBID)
@@ -145,7 +151,7 @@ private enum InstalledAppScanner {
             }
         }
 
-        // 2. Nạp từ CSStoreEngine snapshot
+        // 2. Từ CSStoreEngine
         for rec in CSStoreEngine.shared.allAppRecords() {
             let cleanBID = zPatchItem.normalizedBundleID(rec.bundleID)
             guard !cleanBID.isEmpty else { continue }
@@ -180,7 +186,7 @@ private enum InstalledAppScanner {
             }
         }
 
-        // 3. Bổ sung từ zPatchStore patches
+        // 3. Từ zPatchStore patches
         for patch in store.patches {
             let cleanBID = zPatchItem.normalizedBundleID(patch.bundleID)
             guard !cleanBID.isEmpty else { continue }
@@ -222,7 +228,7 @@ private enum InstalledAppScanner {
             }
         }
 
-        // 4. Quét thư mục /var/mobile/Containers/Data/Application để gắn containerPath và bắt thêm UUID
+        // 4. Quét thư mục container /var/mobile/Containers/Data/Application
         var seenUUIDs = Set<String>()
         for root in dataContainerRoots {
             guard let entries = try? fm.contentsOfDirectory(atPath: root), !entries.isEmpty else { continue }
