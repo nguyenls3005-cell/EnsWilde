@@ -298,3 +298,127 @@ struct AppPickerScannerView: View {
     }
 
     var body: some View {
+        NavigationStack {
+            List {
+                if canUseTypedBundleID {
+                    let cleanBID = zPatchItem.normalizedBundleID(trimmedQuery)
+                    Section {
+                        Button {
+                            selectBundleID(cleanBID, appName: nil, containerPath: "")
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Dùng Bundle ID này")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(cleanBID)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.up.forward.app")
+                            }
+                        }
+                    }
+                }
+
+                if isLoading && apps.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Đang quét danh sách app...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if filteredApps.isEmpty {
+                    Text("Không có app khớp. Gõ Bundle ID vào ô tìm kiếm để chọn nhanh.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(filteredApps) { app in
+                        let isSelected = bundleID.caseInsensitiveCompare(app.bundleID) == .orderedSame
+                        Button {
+                            selectBundleID(app.bundleID, appName: app.name, containerPath: app.containerPath, icon: app.icon)
+                        } label: {
+                            HStack(spacing: 12) {
+                                if let icon = app.icon {
+                                    Image(uiImage: icon)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 34, height: 34)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(app.bundleID)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                        .fontWeight(.semibold)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "Tìm tên app hoặc nhập Bundle ID")
+            .navigationTitle("Chọn app")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Đóng") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        loadApps(forceRefresh: true)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .onAppear {
+                if apps.isEmpty {
+                    loadApps(forceRefresh: false)
+                }
+            }
+        }
+    }
+
+    private func selectBundleID(
+        _ selected: String,
+        appName: String?,
+        containerPath: String,
+        icon: UIImage? = nil
+    ) {
+        let clean = zPatchItem.normalizedBundleID(selected)
+        guard !clean.isEmpty else { return }
+        bundleID = clean
+        if !containerPath.isEmpty {
+            zPatchStore.shared.registerContainer(bundleID: clean, containerPath: containerPath)
+        }
+        if let appName, !appName.isEmpty {
+            zPatchStore.shared.registerAppMeta(bundleID: clean, appName: appName, icon: icon)
+        }
+        onSelectBundleID?(clean)
+        dismiss()
+    }
+
+    private func loadApps(forceRefresh: Bool) {
+        isLoading = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = InstalledAppScanner.scanApps(forceRefresh: forceRefresh)
+            DispatchQueue.main.async {
+                self.apps = found
+                self.isLoading = false
+            }
+        }
+    }
+}
