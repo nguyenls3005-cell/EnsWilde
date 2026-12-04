@@ -21,68 +21,45 @@ private enum InstalledAppScanner {
         return trimmed.contains(".")
     }
 
-    private static func isRandomHashOrId(_ token: String) -> Bool {
+    private static func isNoisyToken(_ token: String) -> Bool {
         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty { return true }
-        if UUID(uuidString: t) != nil { return true }
-        // Toàn số dài (vd: 100083265255011)
-        if t.count >= 8 && t.range(of: "^[0-9]+$", options: .regularExpression) != nil {
+        if t.isEmpty || UUID(uuidString: t) != nil { return true }
+        if t.count >= 8 && t.range(of: "^[0-9]+$", options: .regularExpression) != nil { return true }
+        if t.count >= 10 && t.range(of: "^[0-9a-fA-F_-]+$", options: .regularExpression) != nil { return true }
+        if t.count >= 8 && t.range(of: "^[A-Za-z0-9]+$", options: .regularExpression) != nil,
+           t.rangeOfCharacter(from: .decimalDigits) != nil,
+           t.rangeOfCharacter(from: .lowercaseLetters) != nil,
+           t.rangeOfCharacter(from: .uppercaseLetters) != nil {
             return true
-        }
-        // Chuỗi hex/hash dài có cả chữ và số (vd: 04b9c3e1e1c3a2d707e0dec16f2b1aea, 2kbq6dr4yt)
-        if t.count >= 8 && t.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil {
-            let hasLetter = t.rangeOfCharacter(from: .letters) != nil
-            let hasDigit = t.rangeOfCharacter(from: .decimalDigits) != nil
-            if hasLetter && hasDigit {
-                return true
-            }
-            if t.count >= 16 && t.range(of: "^[0-9a-fA-F]+$", options: .regularExpression) != nil {
-                return true
-            }
         }
         return false
     }
 
-    private static func deriveDisplayName(from bundleID: String, rawName: String?, cachedName: String?) -> String {
-        if let c = cachedName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !c.isEmpty, c.caseInsensitiveCompare(bundleID) != .orderedSame, !isRandomHashOrId(c) {
-            return c
-        }
-        if let n = rawName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !n.isEmpty, n.caseInsensitiveCompare(bundleID) != .orderedSame, !isRandomHashOrId(n) {
-            return n
-        }
-
+    private static func fallbackName(from bundleID: String) -> String {
         let parts = bundleID.split(separator: ".").map(String.init)
-        let skippedWords: Set<String> = [
+        let skipped: Set<String> = [
             "com", "net", "org", "io", "co", "app", "apps", "ios", "mobile", "client",
             "official", "free", "pro", "plus", "widget", "extension", "share", "intent",
             "notification", "remotefeatureflags", "iga", "odvm", "account"
         ]
-
-        // Duyệt từ cuối lên để tìm segment có ý nghĩa, bỏ qua hash / số / suffix chung
-        for idx in stride(from: parts.count - 1, through: 0, by: -1) {
-            let seg = parts[idx]
-            let low = seg.lowercased()
-            if skippedWords.contains(low) || isRandomHashOrId(seg) {
-                continue
-            }
-            // Nếu segment này là tên app (vd: Authenticator, a-Shell-mini, bitwarden)
-            if seg.contains("-") {
-                return seg.split(separator: "-")
-                    .map { part in
-                        let s = String(part)
-                        return s.count <= 2 ? s.uppercased() : s.prefix(1).uppercased() + s.dropFirst()
-                    }
-                    .joined(separator: "-")
-            }
-            if seg.count <= 3 && seg == seg.lowercased() {
-                return seg.uppercased()
-            }
+        for seg in parts.reversed() {
+            if skipped.contains(seg.lowercased()) || isNoisyToken(seg) { continue }
+            if seg.count <= 3 && seg == seg.lowercased() { return seg.uppercased() }
             return seg.prefix(1).uppercased() + seg.dropFirst()
         }
+        return bundleID
+    }
 
-        return parts.first ?? bundleID
+    private static func extractDisplayName(from plist: [String: Any]) -> String? {
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            if let raw = plist[key] as? String {
+                let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty, !s.hasPrefix("$(") {
+                    return s
+                }
+            }
+        }
+        return nil
     }
 
     private static func upsertApp(
@@ -92,25 +69,37 @@ private enum InstalledAppScanner {
         containerPath: String,
         icon: UIImage? = nil
     ) {
-        let trimmedBID = rawBID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidBundleID(trimmedBID) else { return }
+        let trimmed = rawBID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidBundleID(trimmed) else { return }
 
-        // Giữ nguyên chữ hoa/thường gốc của Bundle ID (chỉ chuẩn hóa typo con.lemon.lvoverseas)
-        let cleanBID = trimmedBID.caseInsensitiveCompare("con.lemon.lvoverseas") == .orderedSame
+        let cleanBID = trimmed.caseInsensitiveCompare("con.lemon.lvoverseas") == .orderedSame
             ? "com.lemon.lvoverseas"
-            : trimmedBID
-
+            : trimmed
         let key = cleanBID.lowercased()
         let store = zPatchStore.shared
-        let cachedName = store.cachedAppName(for: cleanBID)
-        let resolvedName = deriveDisplayName(from: cleanBID, rawName: rawName, cachedName: cachedName)
+
+        let cleanRawName: String? = {
+            guard let n = rawName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !n.isEmpty,
+                  n.caseInsensitiveCompare(cleanBID) != .orderedSame else { return nil }
+            return n
+        }()
+
+        let cachedName: String? = {
+            guard let c = store.cachedAppName(for: cleanBID)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !c.isEmpty,
+                  c.caseInsensitiveCompare(cleanBID) != .orderedSame else { return nil }
+            return c
+        }()
+
+        let fb = fallbackName(from: cleanBID)
+        let resolvedName = cleanRawName ?? cachedName ?? fb
         let resolvedIcon = icon ?? store.cachedAppIcon(for: cleanBID)
         let normContainer = containerPath.isEmpty ? "" : CSStoreEngine.normalizeVarPath(containerPath)
 
         if let existing = map[key] {
-            let existingIsFallback = isRandomHashOrId(existing.name) || existing.name.caseInsensitiveCompare(existing.bundleID) == .orderedSame
-            let newIsBetter = !isRandomHashOrId(resolvedName) && resolvedName.caseInsensitiveCompare(cleanBID) != .orderedSame
-            let finalName = (existingIsFallback && newIsBetter) ? resolvedName : existing.name
+            let existingIsFallback = existing.name == fb || existing.name.caseInsensitiveCompare(cleanBID) == .orderedSame
+            let finalName = (existingIsFallback && cleanRawName != nil) ? cleanRawName! : existing.name
             let finalContainer = existing.containerPath.isEmpty ? normContainer : existing.containerPath
             map[key] = ScannedAppItem(
                 id: existing.id,
@@ -129,96 +118,102 @@ private enum InstalledAppScanner {
             )
         }
 
-        if !isRandomHashOrId(resolvedName) && resolvedName.caseInsensitiveCompare(cleanBID) != .orderedSame {
+        if cleanRawName != nil || cachedName != nil {
             store.registerAppMeta(bundleID: cleanBID, appName: resolvedName, icon: resolvedIcon)
         }
     }
 
-    private static func extractNameFromPlistDict(_ dict: [String: Any]) -> String? {
-        let keys = [
-            "CFBundleDisplayName",
-            "CFBundleName",
-            "MCMMetadataDisplayName",
-            "AppName",
-            "DisplayName"
+    private static func scanBundleAppsFast(into map: inout [String: ScannedAppItem]) {
+        let roots = [
+            "/private/var/containers/Bundle/Application",
+            "/var/containers/Bundle/Application"
         ]
-        for k in keys {
-            if let val = dict[k] as? String {
-                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, !trimmed.hasPrefix("$("), !isRandomHashOrId(trimmed) {
-                    return trimmed
+        let fm = FileManager.default
+
+        for root in roots {
+            _ = wq.grantAccess(path: root, requireWrite: false, allowFsgetpathFallback: true)
+            var uuidDirs = fsHandlers.getDirPaths(root, forceRefresh: false)
+            if uuidDirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
+                uuidDirs = names.map { (root as NSString).appendingPathComponent($0) }
+            }
+            guard !uuidDirs.isEmpty else { continue }
+
+            for uuidDir in uuidDirs {
+                let folder = (uuidDir as NSString).lastPathComponent
+                guard UUID(uuidString: folder) != nil else { continue }
+
+                guard let entries = try? fm.contentsOfDirectory(atPath: uuidDir),
+                      let appDirName = entries.first(where: { $0.hasSuffix(".app") }) else { continue }
+
+                let infoPath = ((uuidDir as NSString).appendingPathComponent(appDirName) as NSString)
+                    .appendingPathComponent("Info.plist")
+                guard fm.fileExists(atPath: infoPath),
+                      let data = try? Data(contentsOf: URL(fileURLWithPath: infoPath)),
+                      data.count <= 1_000_000,
+                      let info = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                      let bid = info["CFBundleIdentifier"] as? String,
+                      isValidBundleID(bid) else { continue }
+
+                let appName = extractDisplayName(from: info)
+                upsertApp(into: &map, bundleID: bid, name: appName, containerPath: "")
+            }
+            break
+        }
+    }
+
+    private static func scanDataContainersFast(into map: inout [String: ScannedAppItem]) {
+        let roots = [
+            "/private/var/mobile/Containers/Data/Application",
+            "/var/mobile/Containers/Data/Application"
+        ]
+        let fm = FileManager.default
+
+        for root in roots {
+            _ = wq.grantAccess(path: root, requireWrite: false, allowFsgetpathFallback: true)
+            var dirs = fsHandlers.getDirPaths(root, forceRefresh: false)
+            if dirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
+                dirs = names.map { (root as NSString).appendingPathComponent($0) }
+            }
+            guard !dirs.isEmpty else { continue }
+
+            for dirPath in dirs {
+                let uuid = (dirPath as NSString).lastPathComponent
+                guard UUID(uuidString: uuid) != nil else { continue }
+
+                let normDir = CSStoreEngine.normalizeVarPath(dirPath)
+                if let knownBID = zPatchStore.shared.bundleIDForContainerUUID(uuid), isValidBundleID(knownBID) {
+                    upsertApp(into: &map, bundleID: knownBID, name: nil, containerPath: normDir)
+                    continue
+                }
+
+                var detectedBID: String? = nil
+                var detectedName: String? = nil
+
+                if let xattrBID = getBIDFromXattr(URL(fileURLWithPath: dirPath)), isValidBundleID(xattrBID) {
+                    detectedBID = xattrBID
+                }
+
+                let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+                if fm.fileExists(atPath: metaPath),
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: metaPath)),
+                   data.count <= 512_000,
+                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                    if detectedBID == nil {
+                        detectedBID = [
+                            plist["MCMMetadataIdentifier"] as? String,
+                            plist["MCMMetadataBundleIdentifier"] as? String,
+                            plist["CFBundleIdentifier"] as? String
+                        ].compactMap { $0 }.first(where: { isValidBundleID($0) })
+                    }
+                    detectedName = extractDisplayName(from: plist)
+                }
+
+                if let bid = detectedBID {
+                    upsertApp(into: &map, bundleID: bid, name: detectedName, containerPath: normDir)
+                    zPatchStore.shared.registerContainer(bundleID: bid, containerPath: normDir)
                 }
             }
-        }
-        return nil
-    }
-
-    private static func extractContainerInfoFast(dirPath: String, fm: FileManager) -> (bundleID: String?, appName: String?) {
-        var detectedBID: String? = nil
-        var detectedName: String? = nil
-
-        if let xattrBID = getBIDFromXattr(URL(fileURLWithPath: dirPath)), isValidBundleID(xattrBID) {
-            detectedBID = xattrBID
-        }
-
-        let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-        if fm.fileExists(atPath: metaPath),
-           let metaData = try? Data(contentsOf: URL(fileURLWithPath: metaPath)),
-           metaData.count <= 512_000,
-           let plist = try? PropertyListSerialization.propertyList(from: metaData, options: [], format: nil) as? [String: Any] {
-            if detectedBID == nil {
-                let candidates = [
-                    plist["MCMMetadataIdentifier"] as? String,
-                    plist["MCMMetadataBundleIdentifier"] as? String,
-                    plist["BundleIdentifier"] as? String,
-                    plist["CFBundleIdentifier"] as? String
-                ]
-                detectedBID = candidates.compactMap { $0 }.first(where: { isValidBundleID($0) })
-            }
-            detectedName = extractNameFromPlistDict(plist)
-        }
-
-        // Chỉ đọc đúng 1 file plist trùng Bundle ID nếu chưa có tên
-        if detectedName == nil, let bid = detectedBID {
-            let appPrefPath = ((dirPath as NSString).appendingPathComponent("Library/Preferences") as NSString)
-                .appendingPathComponent("\(bid).plist")
-            if fm.fileExists(atPath: appPrefPath),
-               let pData = try? Data(contentsOf: URL(fileURLWithPath: appPrefPath)),
-               pData.count <= 512_000,
-               let pDict = try? PropertyListSerialization.propertyList(from: pData, options: [], format: nil) as? [String: Any] {
-                detectedName = extractNameFromPlistDict(pDict)
-            }
-        }
-
-        return (detectedBID, detectedName)
-    }
-
-    private static func scanDataContainers(into map: inout [String: ScannedAppItem]) {
-        let root = "/private/var/mobile/Containers/Data/Application"
-        let fm = FileManager.default
-        _ = wq.grantAccess(path: root, requireWrite: false, allowFsgetpathFallback: true)
-
-        var dirs = fsHandlers.getDirPaths(root, forceRefresh: false)
-        if dirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
-            dirs = names.map { (root as NSString).appendingPathComponent($0) }
-        }
-        guard !dirs.isEmpty else { return }
-
-        for dirPath in dirs {
-            let uuid = (dirPath as NSString).lastPathComponent
-            guard UUID(uuidString: uuid) != nil else { continue }
-
-            let normDir = CSStoreEngine.normalizeVarPath(dirPath)
-            if let knownBID = zPatchStore.shared.bundleIDForContainerUUID(uuid), isValidBundleID(knownBID) {
-                upsertApp(into: &map, bundleID: knownBID, name: nil, containerPath: normDir)
-                continue
-            }
-
-            let info = extractContainerInfoFast(dirPath: dirPath, fm: fm)
-            if let bid = info.bundleID {
-                upsertApp(into: &map, bundleID: bid, name: info.appName, containerPath: normDir)
-                zPatchStore.shared.registerContainer(bundleID: bid, containerPath: normDir)
-            }
+            break
         }
     }
 
@@ -249,7 +244,8 @@ private enum InstalledAppScanner {
             )
         }
 
-        scanDataContainers(into: &byLowerBID)
+        scanBundleAppsFast(into: &byLowerBID)
+        scanDataContainersFast(into: &byLowerBID)
 
         for patch in store.patches {
             upsertApp(
