@@ -148,23 +148,29 @@ private enum InstalledAppScanner {
 
         var byLowerBID: [String: ScannedAppItem] = [:]
 
-        // LOGIC MỚI: Sử dụng JITEnableContext để lấy toàn bộ App (kể cả hệ thống) cực nhanh
-        if let allApps = try? JITEnableContext.shared.getAllAppsInfo() as? [String: [String: Any]] {
-            for (bid, info) in allApps {
-                let name = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String)
-                let rawContainer = (info["Container"] as? String) ?? ""
-                let normContainer = rawContainer.isEmpty ? "" : CSStoreEngine.normalizeVarPath((rawContainer.replacingOccurrences(of: "file://", with: "") as NSString).standardizingPath)
-                
-                upsertApp(into: &byLowerBID, bundleID: bid, name: name, containerPath: normContainer)
+        // LOGIC MỚI: Dùng JIT và bọc autoreleasepool để không bị OOM/Crash
+        autoreleasepool {
+            if let allApps = try? JITEnableContext.shared.getAllAppsInfo() as? [String: [String: Any]] {
+                for (bid, info) in allApps {
+                    autoreleasepool {
+                        let name = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String)
+                        let rawContainer = (info["Container"] as? String) ?? ""
+                        let normContainer = rawContainer.isEmpty ? "" : CSStoreEngine.normalizeVarPath((rawContainer.replacingOccurrences(of: "file://", with: "") as NSString).standardizingPath)
+                        
+                        upsertApp(into: &byLowerBID, bundleID: bid, name: name, containerPath: normContainer)
+                    }
+                }
             }
         }
 
-        // LOGIC MỚI: Fallback dùng CSStoreEngine nếu JIT không trả về dữ liệu (dành cho patch cũ)
-        for rec in CSStoreEngine.shared.allAppRecords() {
-            upsertApp(into: &byLowerBID, bundleID: rec.bundleID, name: rec.name, containerPath: rec.dataContainerPath)
+        // Bổ sung CSStore (dự phòng)
+        autoreleasepool {
+            for rec in CSStoreEngine.shared.allAppRecords() {
+                upsertApp(into: &byLowerBID, bundleID: rec.bundleID, name: rec.name, containerPath: rec.dataContainerPath)
+            }
         }
 
-        // LOGIC MỚI: Bổ sung các app đang có patch nhưng không có trong danh sách quét
+        // Bổ sung Patch cũ
         for patch in store.patches {
             upsertApp(into: &byLowerBID, bundleID: patch.bundleID, name: nil, containerPath: patch.cachedDestinationPath ?? "")
         }
@@ -359,11 +365,17 @@ struct AppPickerScannerView: View {
         dismiss()
     }
 
+    // SỬA LỖI CRASH: Dùng Task.detached thay vì DispatchQueue.global
     private func loadApps(forceRefresh: Bool) {
         isLoading = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            let found = InstalledAppScanner.scanApps(forceRefresh: forceRefresh)
-            DispatchQueue.main.async {
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                return autoreleasepool {
+                    InstalledAppScanner.scanApps(forceRefresh: forceRefresh)
+                }
+            }.value
+            
+            await MainActor.run {
                 self.apps = found
                 self.isLoading = false
             }
