@@ -9,6 +9,13 @@ private struct ScannedAppItem: Identifiable, Hashable {
     let bundleID: String
     let containerPath: String
     let icon: UIImage?
+
+    static func == (lhs: ScannedAppItem, rhs: ScannedAppItem) -> Bool {
+        lhs.id == rhs.id && lhs.bundleID == rhs.bundleID
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
 }
 
 private enum InstalledAppScanner {
@@ -16,7 +23,6 @@ private enum InstalledAppScanner {
     private static var memoryCache: [ScannedAppItem] = []
 
     private static func sanitizeBundleID(_ raw: String) -> String {
-        // Chỉ giữ ký tự hợp lệ của Bundle ID (chữ, số, dấu chấm, gạch ngang, gạch dưới)
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_")
         let scalars = raw.unicodeScalars.filter { allowed.contains($0) }
         let cleaned = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -30,7 +36,6 @@ private enum InstalledAppScanner {
         let clean = sanitizeBundleID(bid)
         guard !clean.isEmpty, clean.contains("."), UUID(uuidString: clean) == nil else { return false }
         let low = clean.lowercased()
-        // Bỏ qua App Group và các SDK tracking không phải app
         if low.hasPrefix("group.") || low.hasPrefix("com.telemetrydeck.") || low.hasPrefix("com.segment.") {
             return false
         }
@@ -52,22 +57,6 @@ private enum InstalledAppScanner {
             return seg.prefix(1).uppercased() + seg.dropFirst()
         }
         return bundleID
-    }
-
-    private static func extractDisplayName(from info: [String: Any], appFolderName: String? = nil) -> String? {
-        for key in ["CFBundleDisplayName", "CFBundleName", "MCMMetadataDisplayName"] {
-            if let raw = info[key] as? String {
-                let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !s.isEmpty, !s.hasPrefix("$(") {
-                    return s
-                }
-            }
-        }
-        if let folder = appFolderName, folder.hasSuffix(".app") {
-            let base = String(folder.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !base.isEmpty { return base }
-        }
-        return nil
     }
 
     private static func upsertApp(
@@ -130,78 +119,6 @@ private enum InstalledAppScanner {
         }
     }
 
-    // Quét nhanh Info.plist trong /private/var/containers/Bundle/Application để lấy tên hiển thị thật (vd: Whitegram)
-    private static func scanInstalledAppBundles(into map: inout [String: ScannedAppItem]) {
-        let root = "/private/var/containers/Bundle/Application"
-        let fm = FileManager.default
-        _ = wq.grantAccess(path: root, requireWrite: false, allowFsgetpathFallback: true)
-
-        guard let uuidNames = try? fm.contentsOfDirectory(atPath: root) else { return }
-
-        for uuid in uuidNames {
-            guard UUID(uuidString: uuid) != nil else { continue }
-            let uuidPath = (root as NSString).appendingPathComponent(uuid)
-            guard let items = try? fm.contentsOfDirectory(atPath: uuidPath),
-                  let appFolder = items.first(where: { $0.hasSuffix(".app") }) else { continue }
-
-            let infoPath = ((uuidPath as NSString).appendingPathComponent(appFolder) as NSString)
-                .appendingPathComponent("Info.plist")
-
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: infoPath)),
-                  let info = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                  let bid = info["CFBundleIdentifier"] as? String else { continue }
-
-            let realName = extractDisplayName(from: info, appFolderName: appFolder)
-            // Ưu tiên tên từ Bundle Info.plist vì đây là tên hiển thị thật của app đã cài
-            upsertApp(into: &map, bundleID: bid, name: realName, containerPath: "", preferNewName: true)
-        }
-    }
-
-    // Quét Data Container để gắn đường dẫn container dữ liệu cho từng app
-    private static func scanDataContainers(into map: inout [String: ScannedAppItem]) {
-        let root = "/private/var/mobile/Containers/Data/Application"
-        let fm = FileManager.default
-        _ = wq.grantAccess(path: root, requireWrite: false, allowFsgetpathFallback: true)
-
-        var dirs = fsHandlers.getDirPaths(root, forceRefresh: false)
-        if dirs.isEmpty, let names = try? fm.contentsOfDirectory(atPath: root) {
-            dirs = names.map { (root as NSString).appendingPathComponent($0) }
-        }
-
-        for dirPath in dirs {
-            let uuid = (dirPath as NSString).lastPathComponent
-            guard UUID(uuidString: uuid) != nil else { continue }
-
-            let normDir = CSStoreEngine.normalizeVarPath(dirPath)
-            if let knownBID = zPatchStore.shared.bundleIDForContainerUUID(uuid) {
-                upsertApp(into: &map, bundleID: knownBID, name: nil, containerPath: normDir, preferNewName: false)
-                continue
-            }
-
-            var detectedBID: String? = getBIDFromXattr(URL(fileURLWithPath: dirPath))
-            var detectedName: String? = nil
-
-            if detectedBID == nil || !isMainAppBundleID(detectedBID!) {
-                let metaPath = (dirPath as NSString).appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
-                if let data = try? Data(contentsOf: URL(fileURLWithPath: metaPath)),
-                   data.count <= 262_144,
-                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-                    detectedBID = [
-                        plist["MCMMetadataIdentifier"] as? String,
-                        plist["MCMMetadataBundleIdentifier"] as? String,
-                        plist["CFBundleIdentifier"] as? String
-                    ].compactMap { $0 }.first(where: { isMainAppBundleID($0) })
-                    detectedName = extractDisplayName(from: plist)
-                }
-            }
-
-            if let bid = detectedBID, isMainAppBundleID(bid) {
-                upsertApp(into: &map, bundleID: bid, name: detectedName, containerPath: normDir, preferNewName: false)
-                zPatchStore.shared.registerContainer(bundleID: sanitizeBundleID(bid), containerPath: normDir)
-            }
-        }
-    }
-
     static func quickSnapshot() -> [ScannedAppItem] {
         lock.lock()
         if !memoryCache.isEmpty {
@@ -210,22 +127,7 @@ private enum InstalledAppScanner {
             return snap
         }
         lock.unlock()
-
-        let store = zPatchStore.shared
-        store.ensureLoaded()
-        var byLowerBID: [String: ScannedAppItem] = [:]
-
-        for rec in CSStoreEngine.shared.allAppRecords() {
-            upsertApp(into: &byLowerBID, bundleID: rec.bundleID, name: rec.name, containerPath: rec.dataContainerPath)
-        }
-
-        for patch in store.patches {
-            upsertApp(into: &byLowerBID, bundleID: patch.bundleID, name: nil, containerPath: patch.cachedDestinationPath ?? "")
-        }
-
-        return byLowerBID.values.sorted {
-            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }
+        return []
     }
 
     static func scanApps(forceRefresh: Bool = false) -> [ScannedAppItem] {
@@ -246,16 +148,23 @@ private enum InstalledAppScanner {
 
         var byLowerBID: [String: ScannedAppItem] = [:]
 
+        // LOGIC MỚI: Sử dụng JITEnableContext để lấy toàn bộ App (kể cả hệ thống) cực nhanh
+        if let allApps = try? JITEnableContext.shared.getAllAppsInfo() as? [String: [String: Any]] {
+            for (bid, info) in allApps {
+                let name = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String)
+                let rawContainer = (info["Container"] as? String) ?? ""
+                let normContainer = rawContainer.isEmpty ? "" : CSStoreEngine.normalizeVarPath((rawContainer.replacingOccurrences(of: "file://", with: "") as NSString).standardizingPath)
+                
+                upsertApp(into: &byLowerBID, bundleID: bid, name: name, containerPath: normContainer)
+            }
+        }
+
+        // LOGIC MỚI: Fallback dùng CSStoreEngine nếu JIT không trả về dữ liệu (dành cho patch cũ)
         for rec in CSStoreEngine.shared.allAppRecords() {
             upsertApp(into: &byLowerBID, bundleID: rec.bundleID, name: rec.name, containerPath: rec.dataContainerPath)
         }
 
-        // Ưu tiên lấy tên hiển thị thật từ .app bundle
-        scanInstalledAppBundles(into: &byLowerBID)
-
-        // Map đường dẫn Data Container
-        scanDataContainers(into: &byLowerBID)
-
+        // LOGIC MỚI: Bổ sung các app đang có patch nhưng không có trong danh sách quét
         for patch in store.patches {
             upsertApp(into: &byLowerBID, bundleID: patch.bundleID, name: nil, containerPath: patch.cachedDestinationPath ?? "")
         }
