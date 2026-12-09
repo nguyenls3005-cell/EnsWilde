@@ -117,8 +117,7 @@ struct AppPickerScannerView: View {
                             selectBundleID(app.bundleID, appName: app.name, containerPath: app.containerPath, icon: app.icon)
                         } label: {
                             HStack(spacing: 12) {
-                                // Dùng Lazy load icon để không bị OOM
-                                LazyAppIconView(bundleID: app.bundleID, initialIcon: app.icon)
+                                LazyAppIconView(bundleID: app.bundleID)
                                 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(app.name)
@@ -152,14 +151,16 @@ struct AppPickerScannerView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        loadApps(forceRefresh: true)
+                        loadApps()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
             }
             .onAppear {
-                loadApps(forceRefresh: false)
+                if apps.isEmpty {
+                    loadApps()
+                }
             }
         }
     }
@@ -183,58 +184,74 @@ struct AppPickerScannerView: View {
         dismiss()
     }
 
-    private func loadApps(forceRefresh: Bool) {
+    // BÊ NGUYÊN LOGIC TỪ APPLISTVIEW
+    private func loadApps() {
         isLoading = true
-        
-        // Chạy ngầm để không đơ UI
-        DispatchQueue.global(qos: .userInitiated).async {
-            // 1. Gọi thẳng vào CSStoreEngine để lấy dữ liệu chuẩn từ hệ thống
-            if forceRefresh {
-                CSStoreEngine.shared.invalidateCache()
-            }
-            
-            let records = CSStoreEngine.shared.allAppRecords()
-            var items: [ScannedAppItem] = []
-            
-            for rec in records {
-                let cleanBID = zPatchItem.normalizedBundleID(rec.bundleID)
-                guard !cleanBID.isEmpty, cleanBID.contains(".") else { continue }
+        Task {
+            do {
+                // Gọi JIT bất đồng bộ đúng chuẩn
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try JITEnableContext.shared.getAllAppsInfo() as? [String : [String : Any]] ?? [:]
+                }.value
                 
-                items.append(ScannedAppItem(
-                    id: cleanBID.lowercased(),
-                    name: rec.name.isEmpty ? cleanBID : rec.name,
-                    bundleID: cleanBID,
-                    containerPath: rec.dataContainerPath,
-                    icon: nil
-                ))
+                // QUAN TRỌNG: Cập nhật cache 1 LẦN DUY NHẤT để không bị crash do ghi UserDefaults liên tục
+                zPatchStore.shared.updateContainerCache(from: loaded)
                 
-                // Cập nhật ngầm cache cho app này
-                if !rec.dataContainerPath.isEmpty {
-                    zPatchStore.shared.registerContainer(bundleID: cleanBID, containerPath: rec.dataContainerPath)
+                var items: [ScannedAppItem] = []
+                for (bid, info) in loaded {
+                    let cleanBID = zPatchItem.normalizedBundleID(bid)
+                    guard !cleanBID.isEmpty, cleanBID.contains("."), UUID(uuidString: cleanBID) == nil else { continue }
+                    
+                    let name = (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? cleanBID
+                    let rawContainer = (info["Container"] as? String) ?? ""
+                    let normContainer = rawContainer.isEmpty ? "" : CSStoreEngine.normalizeVarPath((rawContainer.replacingOccurrences(of: "file://", with: "") as NSString).standardizingPath)
+                    
+                    items.append(ScannedAppItem(
+                        id: cleanBID.lowercased(),
+                        name: name,
+                        bundleID: cleanBID,
+                        containerPath: normContainer,
+                        icon: nil
+                    ))
                 }
-                zPatchStore.shared.registerAppMeta(bundleID: cleanBID, appName: rec.name, icon: nil)
-            }
-            
-            // Sắp xếp theo tên A-Z
-            items.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            
-            DispatchQueue.main.async {
-                self.apps = items
-                self.isLoading = false
+                
+                // Thêm các patch đang có
+                for patch in zPatchStore.shared.patches {
+                    let cleanBID = zPatchItem.normalizedBundleID(patch.bundleID)
+                    if !items.contains(where: { $0.bundleID.lowercased() == cleanBID.lowercased() }) {
+                        items.append(ScannedAppItem(
+                            id: cleanBID.lowercased(),
+                            name: zPatchStore.shared.cachedAppName(for: cleanBID) ?? cleanBID,
+                            bundleID: cleanBID,
+                            containerPath: patch.cachedDestinationPath ?? "",
+                            icon: nil
+                        ))
+                    }
+                }
+                
+                items.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                
+                await MainActor.run {
+                    self.apps = items
+                    self.isLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isLoading = false
+                }
             }
         }
     }
 }
 
-// Icon Lazy Load: Dùng CSStore để lấy đường dẫn app, load file PNG (Không JIT)
+// Icon Lazy load chuẩn của AppListView, tự huỷ nếu cuộn nhanh
 private struct LazyAppIconView: View {
     let bundleID: String
-    let initialIcon: UIImage?
-    @State private var loadedIcon: UIImage?
+    @State private var icon: UIImage?
     
     var body: some View {
         Group {
-            if let img = initialIcon ?? loadedIcon {
+            if let img = icon {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
@@ -249,33 +266,20 @@ private struct LazyAppIconView: View {
         .frame(width: 34, height: 34)
         .background(Color(UIColor.tertiarySystemFill))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .onAppear {
-            guard (initialIcon ?? loadedIcon) == nil else { return }
-            
-            // Lấy từ cache trước
+        .task(id: bundleID) {
+            guard icon == nil else { return }
             if let cached = zPatchStore.shared.cachedAppIcon(for: bundleID) {
-                self.loadedIcon = cached
+                self.icon = cached
                 return
             }
+            let loaded = await Task.detached(priority: .background) {
+                try? JITEnableContext.shared.getAppIcon(withBundleId: bundleID)
+            }.value
             
-            // Nếu chưa có, đọc từ Bundle
-            DispatchQueue.global(qos: .background).async {
-                if let appBundlePath = CSStoreEngine.shared.record(forBundleID: bundleID)?.appBundlePath,
-                   !appBundlePath.isEmpty {
-                    _ = wq.grantAccess(path: appBundlePath, requireWrite: false, allowFsgetpathFallback: true)
-                    
-                    // Các tên icon phổ biến
-                    let names = ["AppIcon60x60@3x.png", "AppIcon60x60@2x.png", "AppIcon60x60.png", "Icon@3x.png", "Icon@2x.png", "Icon.png"]
-                    for name in names {
-                        let p = (appBundlePath as NSString).appendingPathComponent(name)
-                        if let img = UIImage(contentsOfFile: p) {
-                            zPatchStore.shared.registerAppMeta(bundleID: bundleID, appName: nil, icon: img)
-                            DispatchQueue.main.async {
-                                self.loadedIcon = img
-                            }
-                            break
-                        }
-                    }
+            if let loaded = loaded {
+                zPatchStore.shared.registerAppMeta(bundleID: bundleID, appName: nil, icon: loaded)
+                await MainActor.run {
+                    self.icon = loaded
                 }
             }
         }
