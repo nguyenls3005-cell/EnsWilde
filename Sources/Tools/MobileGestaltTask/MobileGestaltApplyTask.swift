@@ -68,9 +68,7 @@ enum MobileGestaltApplyTask {
         }
 
         try saveVerifiedBackup(data: liveData, to: MGURL.preApplyGestaltURL)
-        if !FileManager.default.fileExists(atPath: MGURL.savedGestaltURL.path) {
-            try saveVerifiedBackup(data: liveData, to: MGURL.savedGestaltURL, shaURL: MGURL.savedGestaltSHA256URL)
-        }
+        _ = try mgEnsureOriginalBackupWithVault(liveData: liveData)
 
         let candidateDict = NSMutableDictionary(dictionary: liveDict)
 
@@ -207,6 +205,12 @@ enum MobileGestaltApplyTask {
         try ensureAccess()
 
         let liveURL = MGURL.fsGestaltURL
+        if !FileManager.default.fileExists(atPath: MGURL.savedGestaltURL.path),
+           mgHasSyncedSystemVault(),
+           let vaultData = try? Data(contentsOf: MGURL.systemVaultGestaltURL) {
+            try? mgSaveOriginalBackupWithDigest(vaultData)
+        }
+
         if FileManager.default.fileExists(atPath: MGURL.savedGestaltURL.path) {
             await emitStep(L("mg_log_reading"), onLogUpdate: onLogUpdate)
             let savedData = try Data(contentsOf: MGURL.savedGestaltURL)
