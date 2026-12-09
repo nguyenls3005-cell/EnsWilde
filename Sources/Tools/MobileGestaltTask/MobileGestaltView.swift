@@ -25,8 +25,13 @@ struct MobileGestaltView: View {
     @State var productType = machineName()
     @State var respring = true
     @State var showPairingFileImporter = false
-    @State var showErrorAlert = false
+
+    @State var showAlert = false
+    @State var alertTitle = ""
+    @State var alertMessage = ""
     @State var taskRunning = false
+    @State var runningAction: String? = nil
+
     @State var initError: String?
     @State var lastError: String?
 
@@ -40,12 +45,14 @@ struct MobileGestaltView: View {
 
     let regionPresets: [MGRegionPreset] = [
         MGRegionPreset(id: "VN", name: "Viet Nam", suffix: "VN/A"),
-        MGRegionPreset(id: "LL", name: "United States", suffix: "LL/A"),
+        MGRegionPreset(id: "X", name: "Australia , New Zealand,...", suffix: "X/A"),
         MGRegionPreset(id: "CH", name: "China", suffix: "CH/A"),
         MGRegionPreset(id: "J", name: "Japan", suffix: "J/A"),
         MGRegionPreset(id: "ZA", name: "Singapore", suffix: "ZA/A"),
-        MGRegionPreset(id: "VC", name: "Canada", suffix: "VC/A"),
+        MGRegionPreset(id: "VC", name: "Canada", suffix: "C/A"),
         MGRegionPreset(id: "ZP", name: "Hong Kong", suffix: "ZP/A"),
+        MGRegionPreset(id: "KH", name: "South Korea", suffix: "KH/A"),
+        MGRegionPreset(id: "ZD", name: "Western Europe", suffix: "ZD/A"),
     ]
 
     @State private var selectedRegionCode: String = "CH"
@@ -217,21 +224,34 @@ struct MobileGestaltView: View {
 
             Section(header: Text(L("section_save_reset"))) {
                 Button(action: saveChanges) {
-                    Label(L("mg_save_settings"), systemImage: "square.and.arrow.down")
+                    HStack {
+                        Label(L("mg_save_settings"), systemImage: "square.and.arrow.down")
+                        if runningAction == "save" {
+                            Spacer()
+                            ProgressView()
+                        }
+                    }
                 }
                 .disabled(taskRunning)
+
                 Button(role: .destructive, action: resetOriginal) {
-                    Label(L("mg_revert_tweaks"), systemImage: "arrow.counterclockwise")
+                    HStack {
+                        Label(L("mg_revert_tweaks"), systemImage: "arrow.counterclockwise")
+                        if runningAction == "revert" {
+                            Spacer()
+                            ProgressView()
+                        }
+                    }
                 }
                 .disabled(taskRunning)
             }
         }
         .navigationTitle(L("tool_mobile_gestalt"))
         .navigationBarTitleDisplayMode(.inline)
-        .alert("Chạy không thành công", isPresented: $showErrorAlert) {
+        .alert(alertTitle, isPresented: $showAlert) {
             Button(L("alert_ok")) {}
         } message: {
-            Text(lastError ?? L("msg_error_unknown"))
+            Text(alertMessage)
         }
         .onAppear { loadData() }
         .onReceive(store.$mgCurrentDict) { newDict in
@@ -331,16 +351,25 @@ struct MobileGestaltView: View {
     private func saveChanges() {
         guard !taskRunning else { return }
         taskRunning = true
+        runningAction = "save"
         GLOBAL_LOG.beginNewSession(header: "=== Lưu MobileGestalt ===")
         GLOBAL_LOG.step("Đang lưu MobileGestalt...")
 
-        Task {
-            do {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+        let targetProductType = productType
+        let chosenRegionCode = selectedRegionCode
+        let currentDIType = dynamicIslandType
+        let isCustomSub = enableCustomSubtype
+        let customSubStr = customSubtypeValue
+        let isModelNameOn = enableModelName
+        let customModelName = modelName
+        let originalMachine = ogMachineName
+        let presets = regionPresets
+        let targetModURL = modMGURL
+        let activeStore = store
 
-                let ce = store.cacheExtra
-                let targetProductType = productType
-                let chosenRegionCode = selectedRegionCode
+        Task.detached(priority: .userInitiated) {
+            do {
+                let ce = activeStore.cacheExtra
 
                 let spoofMap: [String: (hw: String, cpu: String, reg: String)] = [
                     "iPhone16,1": ("D83AP", "t8130", "A2848"),
@@ -361,7 +390,7 @@ struct MobileGestaltView: View {
                     "iPhone19,4": ("V68AP", "t8160", "A3447")
                 ]
 
-                if targetProductType != ogMachineName, let info = spoofMap[targetProductType] {
+                if targetProductType != originalMachine, let info = spoofMap[targetProductType] {
                     ce[MGKey.productType] = targetProductType
                     ce["oYicEKzVTz4/CxxE05pEgQ"] = info.hw
                     ce["5pYKlGnYYBzGvAlIU8RjEQ"] = info.cpu
@@ -375,7 +404,7 @@ struct MobileGestaltView: View {
                     ce.removeObject(forKey: "EqrsVvjcYDdxHBiQmGhAWw")
                     ce.removeObject(forKey: "LBJfwOEzExRxzlAnSuI7eg")
                     ce.removeObject(forKey: "waGD2UTpntjbDXD1r3oALQ")
-                } else if targetProductType == ogMachineName {
+                } else if targetProductType == originalMachine {
                     if let ogCE = NSDictionary(contentsOf: MGURL.savedGestaltURL)?["CacheExtra"] as? NSDictionary {
                         for key in ["h9jDsbgj7xIVeIQ8S3/X3Q", "oYicEKzVTz4/CxxE05pEgQ", "5pYKlGnYYBzGvAlIU8RjEQ", "97JDvERpVwO+GHtthIh7hA"] {
                             if let val = ogCE[key] { ce[key] = val } else { ce.removeObject(forKey: key) }
@@ -384,56 +413,59 @@ struct MobileGestaltView: View {
                 }
 
                 let art = (ce[MGKey.artwork] as? NSMutableDictionary) ?? NSMutableDictionary()
-                if dynamicIslandType == 0 {
+                if currentDIType == 0 {
                     art.removeObject(forKey: "ArtworkDeviceSubType")
-                } else if dynamicIslandType > 0 {
+                } else if currentDIType > 0 {
                     let subtypes = [0, 2436, 2556, 2796, 2976, 2622, 2868, 2736, 2662]
-                    art["ArtworkDeviceSubType"] = subtypes[dynamicIslandType]
+                    art["ArtworkDeviceSubType"] = subtypes[currentDIType]
                     ce["YlEtTtHlNesRBMal1CqRaA"] = 1
-                } else if enableCustomSubtype, let val = Int(customSubtypeValue.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                } else if isCustomSub, let val = Int(customSubStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
                     art["ArtworkDeviceSubType"] = val
                     ce["YlEtTtHlNesRBMal1CqRaA"] = 1
                 }
-                if enableModelName {
-                    art["ArtworkDeviceProductDescription"] = modelName
+                if isModelNameOn {
+                    art["ArtworkDeviceProductDescription"] = customModelName
                 } else {
                     art.removeObject(forKey: "ArtworkDeviceProductDescription")
                 }
                 ce[MGKey.artwork] = art
 
-                if chosenRegionCode != "CUSTOM", let preset = regionPresets.first(where: { $0.id == chosenRegionCode }) {
+                if chosenRegionCode != "CUSTOM", let preset = presets.first(where: { $0.id == chosenRegionCode }) {
                     ce[MGKey.regionCode] = preset.id
                     ce[MGKey.regionSysconfig] = preset.suffix
                     ce[MGKey.regionInfo] = preset.suffix
                     ce["yK+xavymRGZ3xWc1tb8XDg"] = preset.suffix
                 }
 
-                try await MobileGestaltApplyTask.applyGestalt(store: store) { log in
+                try await MobileGestaltApplyTask.applyGestalt(store: activeStore) { log in
                     print(log)
                 }
 
                 let liveURL = URL(filePath: MobileGestaltApplyTask.onDeviceMGPath)
                 let expectedData = try Data(contentsOf: liveURL)
-                try expectedData.write(to: modMGURL)
-
-                store.loadFromPlist(url: modMGURL)
+                try expectedData.write(to: targetModURL, options: .atomic)
 
                 await MainActor.run {
-                    self.mobileGestalt = store.mgCurrentDict
+                    activeStore.loadFromPlist(url: targetModURL)
+                    self.mobileGestalt = activeStore.mgCurrentDict
                     hydrateFromDict()
                     showApplyTab = true
                     taskRunning = false
+                    runningAction = nil
                     GLOBAL_LOG.success("Lưu MobileGestalt thành công.")
-                    lastError = L("mg_save_success_message")
-                    showErrorAlert = true
+                    alertTitle = "Thành công"
+                    alertMessage = L("mg_save_success_message")
+                    showAlert = true
                 }
             } catch {
                 await MainActor.run {
                     taskRunning = false
+                    runningAction = nil
                     GLOBAL_LOG.error("Chạy không thành công")
                     GLOBAL_LOG.error("Chi tiết lỗi: \(error.localizedDescription)")
-                    lastError = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
-                    showErrorAlert = true
+                    alertTitle = "Chạy không thành công"
+                    alertMessage = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
+                    showAlert = true
                 }
             }
         }
@@ -442,36 +474,41 @@ struct MobileGestaltView: View {
     private func resetOriginal() {
         guard !taskRunning else { return }
         taskRunning = true
+        runningAction = "revert"
         GLOBAL_LOG.beginNewSession(header: "=== Khôi phục MobileGestalt ===")
         GLOBAL_LOG.step("Đang khôi phục MobileGestalt gốc...")
 
-        Task {
-            do {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+        let targetModURL = modMGURL
+        let activeStore = store
 
+        Task.detached(priority: .userInitiated) {
+            do {
                 try await MobileGestaltApplyTask.restoreGestalt { log in
                     print(log)
                 }
 
-                try? FileManager.default.removeItem(at: modMGURL)
+                try? FileManager.default.removeItem(at: targetModURL)
 
                 await MainActor.run {
-                    store.mgCurrentDict = NSMutableDictionary()
-                    self.mobileGestalt = store.mgCurrentDict
+                    self.mobileGestalt = activeStore.mgCurrentDict
                     hydrateFromDict()
                     showApplyTab = true
                     taskRunning = false
+                    runningAction = nil
                     GLOBAL_LOG.success("Đã khôi phục MobileGestalt thành công.")
-                    lastError = L("mg_revert_success_message")
-                    showErrorAlert = true
+                    alertTitle = "Thành công"
+                    alertMessage = L("mg_revert_success_message")
+                    showAlert = true
                 }
             } catch {
                 await MainActor.run {
                     taskRunning = false
+                    runningAction = nil
                     GLOBAL_LOG.error("Chạy không thành công")
                     GLOBAL_LOG.error("Chi tiết lỗi: \(error.localizedDescription)")
-                    lastError = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
-                    showErrorAlert = true
+                    alertTitle = "Chạy không thành công"
+                    alertMessage = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
+                    showAlert = true
                 }
             }
         }
