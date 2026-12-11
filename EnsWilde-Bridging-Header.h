@@ -20,7 +20,6 @@
 #import "airlift.h"
 #import "GrappaHelper.h"
 
-// Hàm cũ (Giữ lại để tránh lỗi link, nhưng đéo dùng trong logic mới)
 long FindCacheDataOffset(const char *mgKey);
 
 #pragma mark - Private API
