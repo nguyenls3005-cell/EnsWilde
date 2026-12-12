@@ -61,6 +61,7 @@ private enum PasscodeHotd0gBridge {
     private static func asDict(_ raw: Any?) -> [String: Any] {
         guard let dict = raw as? [AnyHashable: Any] else { return [:] }
         var out: [String: Any] = [:]
+        out.reserveCapacity(dict.count)
         for (k, v) in dict {
             if let key = k as? String { out[key] = v }
         }
@@ -162,7 +163,8 @@ private enum PasscodeHotd0gBridge {
 
         for stepPath in chain {
             var stepGranted = false
-            for variant in [stepPath, stepPath.replacingOccurrences(of: "/private/var/", with: "/var/")] {
+            let altPath = stepPath.replacingOccurrences(of: "/private/var/", with: "/var/")
+            for variant in [stepPath, altPath] {
                 let res = trySingleGrant(for: variant)
                 if res.ok {
                     stepGranted = true
@@ -290,22 +292,23 @@ class PasscodeThemeViewModel: ObservableObject {
             let accessing = sourceURL.startAccessingSecurityScopedResource()
             defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
 
-            let tempFileURL = FileManager.default.temporaryDirectory
+            let fm = FileManager.default
+            let tempFileURL = fm.temporaryDirectory
                 .appendingPathComponent("\(UUID().uuidString).zip")
-            defer { try? FileManager.default.removeItem(at: tempFileURL) }
+            defer { try? fm.removeItem(at: tempFileURL) }
 
-            try? FileManager.default.removeItem(at: tempFileURL)
-            try FileManager.default.copyItem(at: sourceURL, to: tempFileURL)
+            try? fm.removeItem(at: tempFileURL)
+            try fm.copyItem(at: sourceURL, to: tempFileURL)
 
             let newTheme = PasscodeTheme(name: name)
             let themeFolder = newTheme.themeFolderURL
-            try? FileManager.default.createDirectory(at: themeFolder, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: themeFolder, withIntermediateDirectories: true)
 
             let detectedSize = PasscodeThemeViewModel.detectSizeFromZIP(at: tempFileURL)
             do {
-                try FileManager.default.unzipItem(at: tempFileURL, to: themeFolder)
+                try fm.unzipItem(at: tempFileURL, to: themeFolder)
             } catch {
-                try? FileManager.default.removeItem(at: themeFolder)
+                try? fm.removeItem(at: themeFolder)
                 throw PasscodeThemeError.invalidFormat
             }
             try PasscodeThemeViewModel.extractImagesRecursively(themeFolder: themeFolder)
@@ -351,8 +354,7 @@ class PasscodeThemeViewModel: ObservableObject {
             guard ext == "png" || ext == "jpg" || ext == "jpeg" else { continue }
             let filename = (rel as NSString).lastPathComponent
             guard let digit = extractDigitStatic(from: filename) else { continue }
-            guard !movedDigits.contains(digit) else { continue }
-            movedDigits.insert(digit)
+            guard movedDigits.insert(digit).inserted else { continue }
             filesToMove.append((fullURL, "\(digit).png"))
         }
 
@@ -445,9 +447,7 @@ class PasscodeThemeViewModel: ObservableObject {
                           (theme.detectedSize == .big && theme.keySize == .small)
         let folderURL = theme.themeFolderURL
 
-        var processedFiles: [(String, URL, String, Bool)] = []
-        var seenNames = Set<String>()
-        let lock = NSLock()
+        var perImageLists = [[(String, URL, String, Bool)]](repeating: [], count: imageFiles.count)
 
         DispatchQueue.concurrentPerform(iterations: imageFiles.count) { i in
             autoreleasepool {
@@ -456,35 +456,40 @@ class PasscodeThemeViewModel: ObservableObject {
                 guard let digit = PasscodeThemeViewModel.extractDigitStatic(from: filename) else { return }
 
                 let stdSub = subtexts[digit] ?? ""
+                let stdNoSpace = stdSub.isEmpty ? nil : stdSub.replacingOccurrences(of: " ", with: "")
                 let ruSub = ruSubtexts[digit]
                 let ukSub = ukSubtexts[digit]
 
-                var localNames: [String] = []
-                localNames.reserveCapacity(locales.count * boldSuffixes.count * 5)
+                var generated: [(String, URL, String, Bool)] = []
+                generated.reserveCapacity(locales.count * boldSuffixes.count * 5)
                 for lang in locales {
                     for bld in boldSuffixes {
-                        localNames.append("\(lang)-\(digit)---white\(bld).png")
+                        generated.append(("\(lang)-\(digit)---white\(bld).png", sourceURL, digit, needsResize))
                         if !stdSub.isEmpty {
-                            localNames.append("\(lang)-\(digit)-\(stdSub)--white\(bld).png")
-                            let noSpace = stdSub.replacingOccurrences(of: " ", with: "")
-                            if noSpace != stdSub {
-                                localNames.append("\(lang)-\(digit)-\(noSpace)--white\(bld).png")
+                            generated.append(("\(lang)-\(digit)-\(stdSub)--white\(bld).png", sourceURL, digit, needsResize))
+                            if let noSpace = stdNoSpace, noSpace != stdSub {
+                                generated.append(("\(lang)-\(digit)-\(noSpace)--white\(bld).png", sourceURL, digit, needsResize))
                             }
                         }
                         if lang == "ru" || language == .universal, let sub = ruSub {
-                            localNames.append("\(lang)-\(digit)-\(sub)--white\(bld).png")
+                            generated.append(("\(lang)-\(digit)-\(sub)--white\(bld).png", sourceURL, digit, needsResize))
                         }
                         if lang == "uk" || language == .universal, let sub = ukSub {
-                            localNames.append("\(lang)-\(digit)-\(sub)--white\(bld).png")
+                            generated.append(("\(lang)-\(digit)-\(sub)--white\(bld).png", sourceURL, digit, needsResize))
                         }
                     }
                 }
-                lock.lock()
-                for name in localNames where !seenNames.contains(name) {
-                    seenNames.insert(name)
-                    processedFiles.append((name, sourceURL, digit, needsResize))
-                }
-                lock.unlock()
+                perImageLists[i] = generated
+            }
+        }
+
+        var processedFiles: [(String, URL, String, Bool)] = []
+        var seenNames = Set<String>()
+        for list in perImageLists where !list.isEmpty {
+            processedFiles.reserveCapacity(processedFiles.count + list.count)
+            seenNames.reserveCapacity(seenNames.count + list.count)
+            for entry in list where seenNames.insert(entry.0).inserted {
+                processedFiles.append(entry)
             }
         }
         return processedFiles
@@ -496,7 +501,7 @@ class PasscodeThemeViewModel: ObservableObject {
         for keySize: PasscodeTheme.KeySize,
         detectedSize: PasscodeTheme.DetectedSize
     ) -> UIImage {
-        var sizeMultiplier: CGFloat = 1.0
+        let sizeMultiplier: CGFloat
         if detectedSize == .small && keySize == .big { sizeMultiplier = 287.0 / 202.0 }
         else if detectedSize == .big && keySize == .small { sizeMultiplier = 202.0 / 287.0 }
         else { return image }
@@ -541,34 +546,38 @@ class PasscodeThemeViewModel: ObservableObject {
             }
         }
 
-        DispatchQueue.concurrentPerform(iterations: primaryIndices.count) { idx in
-            autoreleasepool {
-                let p = processedFiles[primaryIndices[idx]]
-                guard let dest = primaryURLByDigit[p.digit] else { return }
-                if p.needsResize {
-                    guard let image = UIImage(contentsOfFile: p.sourceURL.path) else { return }
-                    let processed = PasscodeThemeViewModel.resizeImage(
-                        image,
-                        for: theme.keySize,
-                        detectedSize: theme.detectedSize
-                    )
-                    guard let data = processed.pngData() else { return }
-                    try? data.write(to: dest)
-                } else {
-                    if (try? fm.linkItem(at: p.sourceURL, to: dest)) == nil {
-                        try? fm.copyItem(at: p.sourceURL, to: dest)
+        if !primaryIndices.isEmpty {
+            DispatchQueue.concurrentPerform(iterations: primaryIndices.count) { idx in
+                autoreleasepool {
+                    let p = processedFiles[primaryIndices[idx]]
+                    guard let dest = primaryURLByDigit[p.digit] else { return }
+                    if p.needsResize {
+                        guard let image = UIImage(contentsOfFile: p.sourceURL.path) else { return }
+                        let processed = PasscodeThemeViewModel.resizeImage(
+                            image,
+                            for: theme.keySize,
+                            detectedSize: theme.detectedSize
+                        )
+                        guard let data = processed.pngData() else { return }
+                        try? data.write(to: dest)
+                    } else {
+                        if (try? fm.linkItem(at: p.sourceURL, to: dest)) == nil {
+                            try? fm.copyItem(at: p.sourceURL, to: dest)
+                        }
                     }
                 }
             }
         }
 
-        DispatchQueue.concurrentPerform(iterations: nonPrimaryIndices.count) { idx in
-            autoreleasepool {
-                let p = processedFiles[nonPrimaryIndices[idx]]
-                guard let src = primaryURLByDigit[p.digit] else { return }
-                let dest = stageDir.appendingPathComponent(p.filename)
-                if (try? fm.linkItem(at: src, to: dest)) == nil {
-                    try? fm.copyItem(at: src, to: dest)
+        if !nonPrimaryIndices.isEmpty {
+            DispatchQueue.concurrentPerform(iterations: nonPrimaryIndices.count) { idx in
+                autoreleasepool {
+                    let p = processedFiles[nonPrimaryIndices[idx]]
+                    guard let src = primaryURLByDigit[p.digit] else { return }
+                    let dest = stageDir.appendingPathComponent(p.filename)
+                    if (try? fm.linkItem(at: src, to: dest)) == nil {
+                        try? fm.copyItem(at: src, to: dest)
+                    }
                 }
             }
         }
@@ -714,10 +723,11 @@ class PasscodeThemeViewModel: ObservableObject {
         let processMs = Int(Date().timeIntervalSince(tProcess) * 1000)
         guard !processedFiles.isEmpty else { throw PasscodeThemeError.noImagesProcessed }
 
-        let stageDir = FileManager.default.temporaryDirectory
+        let fm = FileManager.default
+        let stageDir = fm.temporaryDirectory
             .appendingPathComponent("hotd0g_passthm_\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: stageDir) }
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stageDir) }
 
         let tStage = Date()
         let totalPerVersion = try fastStage(processedFiles: processedFiles, theme: theme, stageDir: stageDir)
@@ -727,6 +737,7 @@ class PasscodeThemeViewModel: ObservableObject {
 
         let sampleFile = processedFiles.first!.filename
         var perVersionTimes: [(String, Int)] = []
+        perVersionTimes.reserveCapacity(totalVersions)
         let tWrite = Date()
 
         for (idx, versionName) in versions.enumerated() {
