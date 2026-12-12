@@ -5,6 +5,7 @@
 
 import Foundation
 import SwiftUI
+import Combine
 
 private enum CallRecHotd0gBridge {
     private static func asDict(_ raw: Any?) -> [String: Any] {
@@ -49,17 +50,18 @@ private enum CallRecHotd0gBridge {
     private static func trySingleGrant(for candidatePath: String) -> (ok: Bool, resolved: String, detail: String) {
         let grant: [String: Any]
         let resolvedKey: String
+        let nsCandidate = candidatePath as NSString
 
         if isMediaOrContainer(candidatePath) {
-            grant = asDict(hd_photos_grant(candidatePath))
+            grant = asDict(hd_photos_grant(nsCandidate))
             resolvedKey = "url"
         } else {
-            let fidRes = asDict(hd_fid_grant(candidatePath))
+            let fidRes = asDict(hd_fid_grant(nsCandidate))
             if fidRes["ok"] as? Bool == true {
                 grant = fidRes
                 resolvedKey = "resolved"
             } else {
-                let bmRes = asDict(hd_grant(candidatePath))
+                let bmRes = asDict(hd_grant(nsCandidate))
                 if bmRes["ok"] as? Bool == true {
                     grant = bmRes
                     resolvedKey = "resolvedPath"
@@ -122,9 +124,10 @@ private enum CallRecHotd0gBridge {
     }
 
     static func readData(at path: String) -> Data? {
-        let res = asDict(hd_read(path, 0, 0))
+        let res = asDict(hd_read(path as NSString, 0, UInt64.max))
         if res["ok"] as? Bool == true {
             if let data = res["data"] as? Data { return data }
+            if let nsData = res["data"] as? NSData { return Data(referencing: nsData) }
             if let str = res["content"] as? String, let data = str.data(using: .utf8) { return data }
         }
         return try? Data(contentsOf: URL(fileURLWithPath: path))
