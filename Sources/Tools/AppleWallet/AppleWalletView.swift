@@ -2,8 +2,6 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 import ZIPFoundation
-import AirliftFFI
-import Network
 
 struct AppleWalletView: View {
     @ObservedObject private var localizationManager = LocalizationManager.shared
@@ -39,12 +37,12 @@ struct AppleWalletView: View {
                 Button(L("wallet_manual_input")) { showAddSheet = true }
                 Button(L("wallet_import_default_zip")) { showImportZIPSheet = true }
             }
-            
+
             Section {
                 Button { showApplyTab = true; showSavedAlert = true } label: {
                     HStack { Image(systemName: "square.and.arrow.down"); Text(L("save_changes")).font(.headline) }.frame(maxWidth: .infinity).padding(.vertical, 4)
                 }.disabled(!walletStore.appleWalletEnabled)
-                
+
                 Button(role: .destructive) {
                     walletStore.cards.removeAll()
                     walletStore.appleWalletEnabled = false
@@ -122,18 +120,7 @@ struct ScanCardIDSheet: View {
 
     private func startScanning() {
         guard !isScanning else { return }
-        
-        guard NetworkStatus.isVPNTunnelPresent() else {
-            scanStatus = L("wallet_scan_vpn_required")
-            return
-        }
-        
-        let pairingPath = URL.documentsDirectory.appendingPathComponent("pairingFile.plist").path
-        guard FileManager.default.fileExists(atPath: pairingPath) else {
-            scanStatus = L("wallet_scan_pairing_missing")
-            return
-        }
-        
+
         isScanning = true
         elapsedTime = 0
         scanStatus = L("wallet_scan_scanning")
@@ -184,68 +171,51 @@ struct ScanCardIDSheet: View {
         stopScanningTimerOnly()
         scanTask?.cancel()
         scanTask = nil
-        al_syslog_stream_stop()
     }
 }
 
-// MARK: - Airlift Syslog Scanner
-
-private final class SyslogContextBox {
-    let onLine: (String) -> Void
-    init(onLine: @escaping (String) -> Void) { self.onLine = onLine }
-}
+// MARK: - hotd0g Card Scanner
 
 func scanOneWalletCardIDSafe(timeout: TimeInterval = 60) async throws -> String {
-    let pairingPath = URL.documentsDirectory.appendingPathComponent("pairingFile.plist").path
-    
+    let deadline = Date().addingTimeInterval(timeout)
+
     return try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { continuation in
-            var resumed = false
-            let lock = NSLock()
-            
-            func safeResume(_ result: Result<String, Error>) {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resumed else { return }
-                resumed = true
-                continuation.resume(with: result)
-                al_syslog_stream_stop()
-            }
-
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                safeResume(.failure(NSError(domain: "Scan", code: -2, userInfo: [NSLocalizedDescriptionKey: "Hết thời gian quét (60s)."])))
-            }
-
             DispatchQueue.global(qos: .userInitiated).async {
-                let box = SyslogContextBox { line in
-                    if line.localizedCaseInsensitiveContains("passd") || line.localizedCaseInsensitiveContains("Cards") {
-                        if let cardID = extractWalletCardID(from: line) {
-                            safeResume(.success(cardID))
+                DisableCallRecordingSoundViewModel.ensureHotd0gConnected()
+
+                let candidateDirs = [
+                    "/var/mobile/Library/Passes/Cards",
+                    "/private/var/mobile/Library/Passes/Cards"
+                ]
+
+                while Date() < deadline {
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+
+                    for dir in candidateDirs {
+                        _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(dir)
+                        if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+                            for entry in entries {
+                                if let found = extractWalletCardID(from: entry) {
+                                    continuation.resume(returning: found)
+                                    return
+                                }
+                            }
                         }
                     }
+
+                    Thread.sleep(forTimeInterval: 1.0)
                 }
-                let opaque = Unmanaged.passRetained(box).toOpaque()
-                
-                let cb: ALSyslogLineCallback = { ctx, msgPtr in
-                    guard let ctx = ctx, let msgPtr = msgPtr else { return }
-                    let box = Unmanaged<SyslogContextBox>.fromOpaque(ctx).takeUnretainedValue()
-                    let line = String(cString: msgPtr)
-                    box.onLine(line)
-                }
-                
-                var errPtr: UnsafeMutablePointer<CChar>? = nil
-                let res = al_syslog_stream_start(pairingPath, cb, opaque, &errPtr)
-                
-                if res != 0 {
-                    let msg = errPtr != nil ? String(cString: errPtr!) : "Không thể khởi động Syslog qua Airlift."
-                    if let e = errPtr { al_string_free(e) }
-                    safeResume(.failure(NSError(domain: "Scan", code: Int(res), userInfo: [NSLocalizedDescriptionKey: msg])))
-                }
-                
-                Unmanaged<SyslogContextBox>.fromOpaque(opaque).release()
+
+                continuation.resume(throwing: NSError(
+                    domain: "Scan",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Hết thời gian quét (60s)."]
+                ))
             }
         }
-    } onCancel: {
-        al_syslog_stream_stop()
-    }
+    } onCancel: {}
 }
