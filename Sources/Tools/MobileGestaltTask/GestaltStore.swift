@@ -172,7 +172,7 @@ struct MGOriginalBackupMetadata: Codable {
 @discardableResult
 func mgSaveOriginalBackupWithDigest(_ data: Data) throws -> MGOriginalBackupMetadata {
     let digest = mgSHA256Hex(data)
-    let dict = NSDictionary(plistData: data)
+    let dict = NSDictionary(mgPlistData: data)
     let meta = MGOriginalBackupMetadata(
         sha256: digest,
         savedAt: Date(),
@@ -251,7 +251,7 @@ func mgHasSyncedSystemVault() -> Bool {
        !expected.isEmpty {
         guard mgSHA256Hex(vaultData).caseInsensitiveCompare(expected) == .orderedSame else { return false }
     }
-    if let dict = NSDictionary(plistData: vaultData), mgPlistContainsSpoofOrCustomState(dict) {
+    if let dict = NSDictionary(mgPlistData: vaultData), mgPlistContainsSpoofOrCustomState(dict) {
         return false
     }
     return true
@@ -263,7 +263,7 @@ func mgSyncSystemVaultIfClean(data: Data) {
     _ = wq.grantAccess(path: dir)
     if fm.fileExists(atPath: MGURL.systemVaultGestaltURL.path),
        let existing = try? Data(contentsOf: MGURL.systemVaultGestaltURL),
-       let existingDict = NSDictionary(plistData: existing),
+       let existingDict = NSDictionary(mgPlistData: existing),
        !mgPlistContainsSpoofOrCustomState(existingDict) {
         if let shaData = try? Data(contentsOf: MGURL.systemVaultSHA256URL),
            let expected = String(data: shaData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -272,7 +272,7 @@ func mgSyncSystemVaultIfClean(data: Data) {
             return
         }
     }
-    guard let dict = NSDictionary(plistData: data), !mgPlistContainsSpoofOrCustomState(dict) else { return }
+    guard let dict = NSDictionary(mgPlistData: data), !mgPlistContainsSpoofOrCustomState(dict) else { return }
     let digest = mgSHA256Hex(data)
     try? data.write(to: MGURL.systemVaultGestaltURL, options: .atomic)
     try? Data(digest.utf8).write(to: MGURL.systemVaultSHA256URL, options: .atomic)
@@ -280,13 +280,13 @@ func mgSyncSystemVaultIfClean(data: Data) {
 
 func mgEnsureOriginalBackupWithVault(liveData: Data) throws -> MGOriginalBackupMetadata {
     let fm = FileManager.default
-    if let liveDict = NSDictionary(plistData: liveData), !mgPlistContainsSpoofOrCustomState(liveDict) {
+    if let liveDict = NSDictionary(mgPlistData: liveData), !mgPlistContainsSpoofOrCustomState(liveDict) {
         mgSyncSystemVaultIfClean(data: liveData)
     }
     if fm.fileExists(atPath: MGURL.savedGestaltURL.path),
        mgVerifySavedOriginalIntegrity(),
        let existingData = try? Data(contentsOf: MGURL.savedGestaltURL),
-       let existingDict = NSDictionary(plistData: existingData),
+       let existingDict = NSDictionary(mgPlistData: existingData),
        !mgPlistContainsSpoofOrCustomState(existingDict) {
         if let meta = mgLoadSavedOriginalMetadata(), meta.sha256 == mgSHA256Hex(existingData) {
             return meta
@@ -386,7 +386,7 @@ class GestaltStore: ObservableObject {
         if fm.fileExists(atPath: MGURL.fsGestaltURL.path),
            let liveData = try? Data(contentsOf: MGURL.fsGestaltURL),
            !liveData.isEmpty,
-           let liveDict = NSMutableDictionary(plistData: liveData) {
+           let liveDict = NSMutableDictionary(mgPlistData: liveData) {
             mgCurrentDict = liveDict
             loadedFromLive = true
             _ = try? mgEnsureOriginalBackupWithVault(liveData: liveData)
@@ -929,7 +929,7 @@ class GestaltStore: ObservableObject {
 }
 
 private extension NSDictionary {
-    convenience init?(plistData data: Data) {
+    convenience init?(mgPlistData data: Data) {
         guard let obj = try? PropertyListSerialization.propertyList(
             from: data,
             options: [.mutableContainersAndLeaves],
@@ -942,7 +942,7 @@ private extension NSDictionary {
 }
 
 private extension NSMutableDictionary {
-    convenience init?(plistData data: Data) {
+    convenience init?(mgPlistData data: Data) {
         guard let obj = try? PropertyListSerialization.propertyList(
             from: data,
             options: [.mutableContainersAndLeaves],
