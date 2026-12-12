@@ -76,7 +76,7 @@ enum Hotd0gBridge {
 
     @discardableResult
     static func grantAccess(for path: String, requireWrite: Bool = true) -> Bool {
-        let std = (path as NSString).standardizingPath
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
         guard !std.isEmpty, std != "/" else { return false }
 
         installWQGrantCallbackIfNeeded()
@@ -85,8 +85,10 @@ enum Hotd0gBridge {
         let fm = FileManager.default
         var isDirFlag: ObjCBool = false
         let exists = fm.fileExists(atPath: std, isDirectory: &isDirFlag)
-        let isDir = exists ? isDirFlag.boolValue : ((try? URL(fileURLWithPath: std).resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
-        let targetDir = isDir ? std : (std as NSString).deletingLastPathComponent
+        let isDir = exists
+            ? isDirFlag.boolValue
+            : ((try? URL(fileURLWithPath: std).resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
+        let targetDir = isDir ? std : URL(fileURLWithPath: std).deletingLastPathComponent().path
 
         lock.lock()
         let alreadyGrantedDir = grantedDirs.contains(targetDir)
@@ -107,13 +109,13 @@ enum Hotd0gBridge {
 
         var hotd0gOK = false
         if isMediaOrContainer {
-            let res = asDict(hd_photos_grant(targetDir as NSString))
+            let res = asDict(hd_photos_grant(targetDir))
             if isNoReplyMessage(res) { markNoReply() }
             hotd0gOK = (res?["ok"] as? Bool) == true
         } else {
-            let r1 = asDict(hd_fid_grant(targetDir as NSString))
+            let r1 = asDict(hd_fid_grant(targetDir))
             if isNoReplyMessage(r1) { markNoReply() }
-            let r2 = (r1?["ok"] as? Bool) == true ? r1 : asDict(hd_grant(targetDir as NSString))
+            let r2 = (r1?["ok"] as? Bool) == true ? r1 : asDict(hd_grant(targetDir))
             if isNoReplyMessage(r2) { markNoReply() }
             hotd0gOK = (r1?["ok"] as? Bool) == true || (r2?["ok"] as? Bool) == true
         }
@@ -128,7 +130,7 @@ enum Hotd0gBridge {
     }
 
     static func readData(at path: String) -> Data? {
-        let std = (path as NSString).standardizingPath
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
         _ = grantAccess(for: std, requireWrite: false)
 
         if !isInCooldown() {
@@ -138,7 +140,7 @@ enum Hotd0gBridge {
             var ok = false
 
             while true {
-                guard let res = asDict(hd_read(std as NSString, offset, chunkSize)) else { break }
+                guard let res = asDict(hd_read(std, offset, chunkSize)) else { break }
                 if isNoReplyMessage(res) {
                     markNoReply()
                     break
@@ -169,7 +171,7 @@ enum Hotd0gBridge {
 
     @discardableResult
     static func writeData(_ data: Data, to path: String) -> Bool {
-        let std = (path as NSString).standardizingPath
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
         guard !std.isEmpty else { return false }
 
         _ = grantAccess(for: std, requireWrite: true)
