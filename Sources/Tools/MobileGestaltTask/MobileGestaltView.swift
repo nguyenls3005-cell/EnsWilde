@@ -529,16 +529,17 @@ struct MobileGestaltView: View {
         var initErr: String? = nil
 
         do {
-            if FileManager.default.fileExists(atPath: liveURL.path) {
-                try? FileManager.default.removeItem(at: modMGURL)
-                try? FileManager.default.copyItem(at: liveURL, to: modMGURL)
-            } else if !FileManager.default.fileExists(atPath: modMGURL.path) {
-                try FileManager.default.copyItem(at: origMGURL, to: modMGURL)
+            let fm = FileManager.default
+            if fm.fileExists(atPath: liveURL.path) {
+                try? fm.removeItem(at: modMGURL)
+                try? fm.copyItem(at: liveURL, to: modMGURL)
+            } else if !fm.fileExists(atPath: modMGURL.path) {
+                try fm.copyItem(at: origMGURL, to: modMGURL)
             }
             chmod(modMGURL.path, 0o644)
 
-            if !FileManager.default.fileExists(atPath: origMGURL.path) {
-                FileManager.default.createFile(atPath: origMGURL.path, contents: nil, attributes: nil)
+            if !fm.fileExists(atPath: origMGURL.path) {
+                fm.createFile(atPath: origMGURL.path, contents: nil, attributes: nil)
             }
             chmod(origMGURL.path, 0o644)
 
