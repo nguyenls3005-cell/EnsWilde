@@ -14,6 +14,20 @@ private enum StoreAccentSync {
         "EnsWilde.StoreAccentHex"
     ]
 
+    private static let namedColors: [String: Color] = [
+        "orange": .orange, "cam": .orange,
+        "blue": .blue, "xanh": .blue, "xanh dương": .blue,
+        "red": .red, "đỏ": .red,
+        "green": .green, "xanh lá": .green,
+        "purple": .purple, "tím": .purple,
+        "pink": .pink, "hồng": .pink,
+        "indigo": .indigo, "chàm": .indigo,
+        "teal": .teal, "mòng két": .teal,
+        "cyan": .cyan, "lục lam": .cyan,
+        "mint": .mint, "bạc hà": .mint,
+        "yellow": .yellow, "vàng": .yellow
+    ]
+
     static func resolveColor() -> Color {
         let defaults = UserDefaults.standard
         for key in candidateKeys {
@@ -32,20 +46,8 @@ private enum StoreAccentSync {
 
     private static func parseColor(_ input: String) -> Color? {
         let lower = input.lowercased()
-        switch lower {
-        case "orange", "cam": return .orange
-        case "blue", "xanh", "xanh dương": return .blue
-        case "red", "đỏ": return .red
-        case "green", "xanh lá": return .green
-        case "purple", "tím": return .purple
-        case "pink", "hồng": return .pink
-        case "indigo", "chàm": return .indigo
-        case "teal", "mòng két": return .teal
-        case "cyan", "lục lam": return .cyan
-        case "mint", "bạc hà": return .mint
-        case "yellow", "vàng": return .yellow
-        default:
-            break
+        if let named = namedColors[lower] {
+            return named
         }
 
         var hex = lower.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
@@ -87,8 +89,10 @@ private final class StoreImageCache {
     }
 
     func store(_ image: UIImage, for url: URL) {
-        let cost = Int(image.size.width * image.size.height * 4)
-        memoryCache.setObject(image, forKey: url.absoluteString as NSString, cost: max(cost, 1))
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let cost = Int(max(pixelWidth * pixelHeight * 4, 1))
+        memoryCache.setObject(image, forKey: url.absoluteString as NSString, cost: cost)
     }
 }
 
@@ -234,12 +238,14 @@ struct RepositoriesListView: View {
 
     private var uniqueRepositories: [ThemeRepository] {
         var seen = Set<String>()
+        seen.reserveCapacity(storeModel.repositories.count)
         var result: [ThemeRepository] = []
+        result.reserveCapacity(storeModel.repositories.count)
         for repo in storeModel.repositories {
-            let key = (repo.jsonURL?.absoluteString.lowercased() ?? "") + "|" + repo.name.lowercased()
-            if seen.contains(key) { continue }
-            seen.insert(key)
-            result.append(repo)
+            let key = "\(repo.jsonURL?.absoluteString.lowercased() ?? "")|\(repo.name.lowercased())"
+            if seen.insert(key).inserted {
+                result.append(repo)
+            }
         }
         return result
     }
@@ -339,7 +345,7 @@ struct RepoRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .task { await fetchCount() }
+        .task(id: repo.id) { await fetchCount() }
     }
 
     @ViewBuilder private var iconView: some View {
@@ -366,8 +372,9 @@ struct RepoRow: View {
         guard let url = repo.jsonURL else { return }
         var req = URLRequest(url: url)
         req.cachePolicy = .returnCacheDataElseLoad
-        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return }
-        guard let json = try? JSONSerialization.jsonObject(with: data) else { return }
+        req.timeoutInterval = 20
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) else { return }
         if let d = json as? [String: Any] {
             themeCount = (d["themes"] as? [[String: Any]] ?? d["packages"] as? [[String: Any]])?.count
         } else if let a = json as? [[String: Any]] {
@@ -473,7 +480,8 @@ struct RepoTagOverviewView: View {
                         }
 
                         ForEach(Array(storeModel.tagGroups.enumerated()), id: \.element.id) { index, group in
-                            let isEnsGroup = group.title.lowercased().contains("ens") || group.title.lowercased().contains("zpatch")
+                            let lowerTitle = group.title.lowercased()
+                            let isEnsGroup = lowerTitle.contains("ens") || lowerTitle.contains("zpatch")
                             tagRowButton(
                                 title: group.title,
                                 count: group.items.count,
@@ -885,22 +893,18 @@ struct RemotePackageDetailView: View {
         Task {
             do {
                 try await storeModel.downloadAndImportTheme(item, themeStore: themeStore)
-                await MainActor.run {
-                    patchStore.reloadFromStorage()
-                    isInstalling = false
-                    alertTitle = "Đã tải gói"
-                    alertMessage = item.isEnsPackage
-                        ? "Đã thêm \"\(item.name)\" vào danh sách. Hãy mở zPatch để kiểm tra rồi tự bấm Apply."
-                        : "Đã tải theme \"\(item.name)\" vào kho Passcode Theme."
-                    showAlert = true
-                }
+                patchStore.reloadFromStorage()
+                isInstalling = false
+                alertTitle = "Đã tải gói"
+                alertMessage = item.isEnsPackage
+                    ? "Đã thêm \"\(item.name)\" vào danh sách. Hãy mở zPatch để kiểm tra rồi tự bấm Apply."
+                    : "Đã tải theme \"\(item.name)\" vào kho Passcode Theme."
+                showAlert = true
             } catch {
-                await MainActor.run {
-                    isInstalling = false
-                    alertTitle = "Chạy không thành công"
-                    alertMessage = error.localizedDescription
-                    showAlert = true
-                }
+                isInstalling = false
+                alertTitle = "Chạy không thành công"
+                alertMessage = error.localizedDescription
+                showAlert = true
             }
         }
     }
