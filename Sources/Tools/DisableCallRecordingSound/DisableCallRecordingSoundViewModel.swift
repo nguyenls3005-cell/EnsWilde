@@ -125,7 +125,6 @@ final class DisableCallRecordingSoundViewModel: ObservableObject {
         return nil
     }
 
-    /// Đọc 1 file đích qua hotd0g (ưu tiên hd_read sau khi cấp quyền qua hotd0g).
     private func readRemoteFileViaHotd0g(remotePath: String) async -> Data? {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
@@ -288,73 +287,83 @@ final class DisableCallRecordingSoundViewModel: ObservableObject {
         }
     }
 
-    // MARK: - hotd0g Helpers
+    // MARK: - hotd0g Helpers (khớp chính xác Hotd0gShim.h)
     nonisolated static func ensureHotd0gConnected(onLog: ((String) -> Void)? = nil) {
-        let rc = hd_connect()
-        if rc == 0 {
+        let info = hd_connect()
+        let ok = (info?["ok"] as? Bool) ?? false
+        if ok {
             onLog?("[hotd0g] Đã kết nối thành công.")
         } else {
-            onLog?("[hotd0g] hd_connect trả về \(rc), tiếp tục thử grant/đọc.")
+            let err = (info?["error"] as? String) ?? "unknown"
+            onLog?("[hotd0g] hd_connect: \(err)")
         }
+    }
+
+    private nonisolated static func dictOK(_ dict: [AnyHashable: Any]?) -> Bool {
+        (dict?["ok"] as? Bool) ?? false
     }
 
     nonisolated static func grantPathWithHotd0g(_ path: String) -> Bool {
         let std = (path as NSString).standardizingPath
         guard !std.isEmpty else { return false }
 
-        var parts = std.components(separatedBy: "/").filter { !$0.isEmpty }
-        var cur = ""
-        var anyGranted = false
+        let isMediaOrContainer =
+            std.hasPrefix("/var/mobile/Media/") ||
+            std.hasPrefix("/private/var/mobile/Media/") ||
+            std.hasPrefix("/var/mobile/Containers/") ||
+            std.hasPrefix("/private/var/mobile/Containers/")
 
+        var anyGranted = false
+        let parts = std.components(separatedBy: "/").filter { !$0.isEmpty }
         if parts.count > 1 {
+            var cur = ""
             for i in 0..<(parts.count - 1) {
                 cur += "/" + parts[i]
-                let granted: Int32 = cur.withCString { cstr in
-                    if std.hasPrefix("/var/mobile/Media/") || std.hasPrefix("/private/var/mobile/Media/") || std.hasPrefix("/var/mobile/Containers/") || std.hasPrefix("/private/var/mobile/Containers/") {
-                        return hd_photos_grant(cstr)
-                    }
-                    return hd_fid_grant(cstr)
+                if isMediaOrContainer {
+                    if dictOK(hd_photos_grant(cur)) { anyGranted = true }
+                } else {
+                    if dictOK(hd_fid_grant(cur)) { anyGranted = true }
                 }
-                if granted == 0 { anyGranted = true }
             }
         }
 
-        let finalGrant: Int32 = std.withCString { cstr in
-            if std.hasPrefix("/var/mobile/Media/") || std.hasPrefix("/private/var/mobile/Media/") || std.hasPrefix("/var/mobile/Containers/") || std.hasPrefix("/private/var/mobile/Containers/") {
-                return hd_photos_grant(cstr)
+        let finalGranted: Bool
+        if isMediaOrContainer {
+            finalGranted = dictOK(hd_photos_grant(std))
+        } else {
+            if dictOK(hd_fid_grant(std)) {
+                finalGranted = true
+            } else {
+                finalGranted = dictOK(hd_grant(std))
             }
-            let fidRes = hd_fid_grant(cstr)
-            if fidRes == 0 { return 0 }
-            return hd_grant(cstr)
         }
 
-        return anyGranted || finalGrant == 0
+        return anyGranted || finalGranted
     }
 
     nonisolated static func readPathWithHotd0g(_ path: String) -> Data? {
         _ = grantPathWithHotd0g(path)
 
-        let chunkSize = 65536
-        var offset: Int64 = 0
+        let chunkSize: UInt64 = 65536
+        var offset: UInt64 = 0
         var collected = Data()
         var readSucceeded = false
 
         while true {
-            var buf = [UInt8](repeating: 0, count: chunkSize)
-            let n: Int64 = path.withCString { cstr in
-                buf.withUnsafeMutableBytes { raw in
-                    guard let base = raw.baseAddress else { return -1 }
-                    return hd_read(cstr, Int64(offset), Int64(chunkSize), base)
-                }
-            }
-            if n > 0 {
-                readSucceeded = true
-                collected.append(buf, count: Int(n))
-                offset += n
-                if n < Int64(chunkSize) { break }
-            } else if n == 0 {
-                readSucceeded = true
+            guard let res = hd_read(path, offset, chunkSize) else {
                 break
+            }
+            let ok = (res["ok"] as? Bool) ?? false
+            guard ok else {
+                break
+            }
+            readSucceeded = true
+            if let chunk = res["data"] as? Data, !chunk.isEmpty {
+                collected.append(chunk)
+                offset += UInt64(chunk.count)
+                if UInt64(chunk.count) < chunkSize {
+                    break
+                }
             } else {
                 break
             }
