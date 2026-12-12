@@ -139,7 +139,10 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
     }
 
     var permittedMutableOffsets: Set<Int> {
-        var set: Set<Int> = [greenTeaOffset, notGreenTeaOffset]
+        var set = Set<Int>()
+        set.reserveCapacity(featureSlotIndices.count + 3)
+        set.insert(greenTeaOffset)
+        set.insert(notGreenTeaOffset)
         if let wOff = wapiOffset {
             set.insert(wOff)
         }
@@ -147,6 +150,50 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
             set.insert(slotIdx * 8)
         }
         return set
+    }
+
+    private static func buildStringHashTable(strings: Data, stringAddress: UInt64, extraUUIDs: [String]) -> (hashByAddress: [UInt64: String], discoveredUUIDs: Set<String>) {
+        var hashByAddress: [UInt64: String] = [:]
+        hashByAddress.reserveCapacity(4096)
+        var discoveredUUIDs = Set<String>()
+
+        for u in extraUUIDs {
+            if u.count == 36, let parsed = UUID(uuidString: u) {
+                discoveredUUIDs.insert(parsed.uuidString.uppercased())
+            }
+        }
+
+        strings.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = rawBuf.count
+            var tokenStart = 0
+            for idx in 0..<count where base[idx] == 0 {
+                let len = idx - tokenStart
+                if len == 22 {
+                    var valid = true
+                    for k in tokenStart..<idx {
+                        let b = base[k]
+                        if !((65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 43 || b == 47) {
+                            valid = false
+                            break
+                        }
+                    }
+                    if valid {
+                        let slice = UnsafeBufferPointer(start: base.advanced(by: tokenStart), count: 22)
+                        hashByAddress[stringAddress + UInt64(tokenStart)] = String(decoding: slice, as: UTF8.self)
+                    }
+                } else if len == 36 {
+                    let slice = UnsafeBufferPointer(start: base.advanced(by: tokenStart), count: 36)
+                    if let text = String(bytes: slice, encoding: .utf8),
+                       let parsedUUID = UUID(uuidString: text) {
+                        discoveredUUIDs.insert(parsedUUID.uuidString.uppercased())
+                    }
+                }
+                tokenStart = idx + 1
+            }
+        }
+
+        return (hashByAddress, discoveredUUIDs)
     }
 
     static func resolveFromLoadedLibrary() -> Result<MGCacheDataLayout, MGCacheResolutionError> {
@@ -191,44 +238,11 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
             return .failure(.malformedImage("Abnormal system library section size or address range. Resolution denied."))
         }
 
-        var hashByAddress: [UInt64: String] = [:]
-        var discoveredUUIDs = Set<String>()
-
-        for u in extraUUIDs {
-            if u.count == 36, let parsed = UUID(uuidString: u) {
-                discoveredUUIDs.insert(parsed.uuidString.uppercased())
-            }
-        }
-
-        strings.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-            let count = rawBuf.count
-            var tokenStart = 0
-            for idx in 0..<count where base[idx] == 0 {
-                let len = idx - tokenStart
-                if len == 22 {
-                    var valid = true
-                    for k in tokenStart..<idx {
-                        let b = base[k]
-                        if !((65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 43 || b == 47) {
-                            valid = false
-                            break
-                        }
-                    }
-                    if valid {
-                        let slice = UnsafeBufferPointer(start: base.advanced(by: tokenStart), count: 22)
-                        hashByAddress[stringAddress + UInt64(tokenStart)] = String(decoding: slice, as: UTF8.self)
-                    }
-                } else if len == 36 {
-                    let slice = UnsafeBufferPointer(start: base.advanced(by: tokenStart), count: 36)
-                    if let text = String(bytes: slice, encoding: .utf8),
-                       let parsedUUID = UUID(uuidString: text) {
-                        discoveredUUIDs.insert(parsedUUID.uuidString.uppercased())
-                    }
-                }
-                tokenStart = idx + 1
-            }
-        }
+        let (hashByAddress, discoveredUUIDs) = buildStringHashTable(
+            strings: strings,
+            stringAddress: stringAddress,
+            extraUUIDs: extraUUIDs
+        )
 
         guard !discoveredUUIDs.isEmpty else {
             return .failure(.uuidNotFound("Failed to find a unique CacheUUID in the system library. Modification denied."))
@@ -331,29 +345,7 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
               let constants = image["constants"] as? [Data] else { return [] }
         
         let stringAddress = addressNum.uint64Value
-        var hashByAddress: [UInt64: String] = [:]
-        strings.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-            let count = rawBuf.count
-            var tokenStart = 0
-            for idx in 0..<count where base[idx] == 0 {
-                let len = idx - tokenStart
-                if len == 22 {
-                    var valid = true
-                    for k in tokenStart..<idx {
-                        let b = base[k]
-                        if !((65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 43 || b == 47) {
-                            valid = false; break
-                        }
-                    }
-                    if valid {
-                        let slice = UnsafeBufferPointer(start: base.advanced(by: tokenStart), count: 22)
-                        hashByAddress[stringAddress + UInt64(tokenStart)] = String(decoding: slice, as: UTF8.self)
-                    }
-                }
-                tokenStart = idx + 1
-            }
-        }
+        let (hashByAddress, _) = buildStringHashTable(strings: strings, stringAddress: stringAddress, extraUUIDs: [])
 
         var expectedSecID: Int? = nil
         var expectedMod: Int? = nil
@@ -383,11 +375,10 @@ struct MGCacheDataLayout: Codable, Equatable, Sendable {
                     if let expMod = expectedMod, (off % 64) != expMod { continue }
                     let rawPtr = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: off, as: UInt64.self))
                     let canonicalPtr = rawPtr & 0x0000_7FFF_FFFF_FFFF
-                    guard let key = hashByAddress[canonicalPtr], !seenKeys.contains(key) else { continue }
+                    guard let key = hashByAddress[canonicalPtr], seenKeys.insert(key).inserted else { continue }
                     let slotIdx = Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: off + 0x3A, as: Int16.self)))
                     let queryType = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: off + 0x3C, as: UInt32.self))
                     guard (-1..<16384).contains(slotIdx), (1...11).contains(queryType) else { continue }
-                    seenKeys.insert(key)
                     results.append(MGSlotDescriptorInfo(obfuscatedKey: key, slotIndex: slotIdx, queryType: queryType))
                 }
             }
