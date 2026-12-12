@@ -142,7 +142,7 @@ enum MGKey {
     static let touchDelivery120Hz = "2OK50OGmkXM1ospsh766WQ"
     static let hearingAidEQ = "SMgTCc2v9AU2ziIHRX8qww"
     static let hearingAidLE = "RyXm3yMC4ejlFvwlEI509w"
-    static let hearingAidPowerRed = "u+c0R+31Df4SUTHrICQkTg"
+    static let hearingAidPowerRed = "u3c0R+31Df4SUTHrICQkTg"
     static let breathingDisturbances = "e0HV2blYUDBk/MsMEQACNA"
     static let usBloodOxygen = "E4vGMChwcVRKD8hMVxnRvg"
     static let workoutUltra = "fu+4kyf8VcMBtgbMyJlLtg"
@@ -150,294 +150,804 @@ enum MGKey {
     static let siriHub = "waGD2UTpntjbDXD1r3oALQ"
     static let onDeviceSiri = "O/7gbXWA5X2IRPVtDRU+bw"
     static let modelPruning = "m4xs4mhvxnAopYrApoLDMw"
-    static let experimentalCacheSlotKeys: [String] = [
-        shutterRelaxation, shutterKeyboardMutePreserve, shutterLegacyMutePreserve, concurrentHPLPMics,
-        photosLocalLight, toneMapping, hdrDeferredProcessing, spatialOverCapture, stereoAudioRec, p3VideoRec,
-        touchSensitiveCamControl, hardwareDetents, cameraHaptics, legacyBatteryInfo, legacyDynamicEndOfCharge,
-        highLuminanceAOD, aodFlipbook, carPlay2, touchDelivery120Hz, hearingAidEQ, hearingAidLE, hearingAidPowerRed,
-        breathingDisturbances, usBloodOxygen, workoutUltra, timeInDaylight, siriHub, onDeviceSiri, modelPruning
-    ]
 }
 
-struct MGSlotRule: Equatable {
+struct MGSlotRule {
     let key: String
     let targetValue: Bool
-    var required: Bool = true
+    let required: Bool
 }
 
-final class GestaltStore: ObservableObject {
-    static let shared = GestaltStore()
+struct MGOriginalBackupMetadata: Codable {
+    let sha256: String
+    let savedAt: Date
+    let machineName: String
+    let systemVersion: String
+    let cacheUUID: String?
+    let cacheVersion: String?
+}
 
-    @Published var mgCurrentDict = NSMutableDictionary()
+@discardableResult
+func mgSaveOriginalBackupWithDigest(_ data: Data) throws -> MGOriginalBackupMetadata {
+    let digest = mgSHA256Hex(data)
+    let dict = NSDictionary(plistData: data)
+    let meta = MGOriginalBackupMetadata(
+        sha256: digest,
+        savedAt: Date(),
+        machineName: currentOriginalMachineName(),
+        systemVersion: UIDevice.current.systemVersion,
+        cacheUUID: dict?["CacheUUID"] as? String,
+        cacheVersion: dict?["CacheVersion"] as? String
+    )
+    try data.write(to: MGURL.savedGestaltURL, options: .atomic)
+    try Data(digest.utf8).write(to: MGURL.savedGestaltSHA256URL, options: .atomic)
+    let metaData = try JSONEncoder().encode(meta)
+    try metaData.write(to: MGURL.savedGestaltURL.deletingLastPathComponent().appendingPathComponent("OriginalGestalt.meta.json"), options: .atomic)
+    return meta
+}
+
+func mgLoadSavedOriginalMetadata() -> MGOriginalBackupMetadata? {
+    let url = MGURL.savedGestaltURL.deletingLastPathComponent().appendingPathComponent("OriginalGestalt.meta.json")
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    return try? JSONDecoder().decode(MGOriginalBackupMetadata.self, from: data)
+}
+
+func mgVerifySavedOriginalIntegrity() -> Bool {
+    guard FileManager.default.fileExists(atPath: MGURL.savedGestaltURL.path),
+          let data = try? Data(contentsOf: MGURL.savedGestaltURL),
+          !data.isEmpty else { return false }
+    let actualDigest = mgSHA256Hex(data)
+    if let shaData = try? Data(contentsOf: MGURL.savedGestaltSHA256URL),
+       let expected = String(data: shaData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !expected.isEmpty {
+        return actualDigest.caseInsensitiveCompare(expected) == .orderedSame
+    }
+    return true
+}
+
+func mgSHA256Hex(_ data: Data) -> String {
+    var ctx = CC_SHA256_CTX()
+    CC_SHA256_Init(&ctx)
+    _ = data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress, data.count > 0 else { return }
+        CC_SHA256_Update(&ctx, base, CC_LONG(data.count))
+    }
+    var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    CC_SHA256_Final(&hash, &ctx)
+    var hex = String()
+    hex.reserveCapacity(hash.count * 2)
+    for b in hash {
+        hex.append(String(format: "%02x", b))
+    }
+    return hex
+}
+
+private func mgPlistContainsSpoofOrCustomState(_ dict: NSDictionary) -> Bool {
+    let extra = dict["CacheExtra"] as? NSDictionary
+    let currentHW = currentOriginalMachineName()
+    if let pt = extra?[MGKey.productType] as? String, !pt.isEmpty, pt != currentHW {
+        return true
+    }
+    if let art = extra?[MGKey.artwork] as? NSDictionary {
+        if let desc = art["ArtworkDeviceProductDescription"] as? String, !desc.isEmpty {
+            return true
+        }
+        if art["ArtworkDeviceSubType"] != nil {
+            return true
+        }
+    }
+    return false
+}
+
+func mgHasSyncedSystemVault() -> Bool {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: MGURL.systemVaultGestaltURL.path),
+          let vaultData = try? Data(contentsOf: MGURL.systemVaultGestaltURL),
+          !vaultData.isEmpty else { return false }
+    if let shaData = try? Data(contentsOf: MGURL.systemVaultSHA256URL),
+       let expected = String(data: shaData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !expected.isEmpty {
+        guard mgSHA256Hex(vaultData).caseInsensitiveCompare(expected) == .orderedSame else { return false }
+    }
+    if let dict = NSDictionary(plistData: vaultData), mgPlistContainsSpoofOrCustomState(dict) {
+        return false
+    }
+    return true
+}
+
+func mgSyncSystemVaultIfClean(data: Data) {
+    let fm = FileManager.default
+    let dir = MGURL.systemVaultGestaltURL.deletingLastPathComponent().path
+    _ = wq.grantAccess(path: dir)
+    if fm.fileExists(atPath: MGURL.systemVaultGestaltURL.path),
+       let existing = try? Data(contentsOf: MGURL.systemVaultGestaltURL),
+       let existingDict = NSDictionary(plistData: existing),
+       !mgPlistContainsSpoofOrCustomState(existingDict) {
+        if let shaData = try? Data(contentsOf: MGURL.systemVaultSHA256URL),
+           let expected = String(data: shaData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           mgSHA256Hex(existing).caseInsensitiveCompare(expected) == .orderedSame {
+            return
+        }
+    }
+    guard let dict = NSDictionary(plistData: data), !mgPlistContainsSpoofOrCustomState(dict) else { return }
+    let digest = mgSHA256Hex(data)
+    try? data.write(to: MGURL.systemVaultGestaltURL, options: .atomic)
+    try? Data(digest.utf8).write(to: MGURL.systemVaultSHA256URL, options: .atomic)
+}
+
+func mgEnsureOriginalBackupWithVault(liveData: Data) throws -> MGOriginalBackupMetadata {
+    let fm = FileManager.default
+    if let liveDict = NSDictionary(plistData: liveData), !mgPlistContainsSpoofOrCustomState(liveDict) {
+        mgSyncSystemVaultIfClean(data: liveData)
+    }
+    if fm.fileExists(atPath: MGURL.savedGestaltURL.path),
+       mgVerifySavedOriginalIntegrity(),
+       let existingData = try? Data(contentsOf: MGURL.savedGestaltURL),
+       let existingDict = NSDictionary(plistData: existingData),
+       !mgPlistContainsSpoofOrCustomState(existingDict) {
+        if let meta = mgLoadSavedOriginalMetadata(), meta.sha256 == mgSHA256Hex(existingData) {
+            return meta
+        }
+        return try mgSaveOriginalBackupWithDigest(existingData)
+    }
+    if mgHasSyncedSystemVault(), let vaultData = try? Data(contentsOf: MGURL.systemVaultGestaltURL) {
+        return try mgSaveOriginalBackupWithDigest(vaultData)
+    }
+    return try mgSaveOriginalBackupWithDigest(liveData)
+}
+
+func currentOriginalMachineName() -> String {
+    let saved = UserDefaults.standard.string(forKey: "ogMachineName") ?? ""
+    if !saved.isEmpty { return saved }
+    let live = MobileGestaltView.machineName()
+    UserDefaults.standard.set(live, forKey: "ogMachineName")
+    return live
+}
+
+private func mgIsIPadOSLikeMode(_ dict: NSDictionary) -> Bool {
+    guard let ce = dict["CacheExtra"] as? NSDictionary else { return false }
+    if let dcn = ce[MGKey.deviceClassNumber] as? NSNumber, dcn.intValue == 3 { return true }
+    if let dc = ce[MGKey.deviceClass] as? String, dc.caseInsensitiveCompare("iPad") == .orderedSame { return true }
+    if let mode = ce["uKc7FPnEO++lVhHWHFlGbQ"] as? NSNumber, mode.intValue != 0 { return true }
+    return false
+}
+
+func isAppleIntellHD() -> Bool {
+    let current = MobileGestaltView.machineName()
+    let original = currentOriginalMachineName()
+    let activeName = (current != original && !current.isEmpty) ? current : original
+    let aiSupportedModels: Set<String> = [
+        "iPhone16,1", "iPhone16,2",
+        "iPhone17,1", "iPhone17,2", "iPhone17,3", "iPhone17,4", "iPhone17,5",
+        "iPhone18,1", "iPhone18,2", "iPhone18,3", "iPhone18,4", "iPhone18,5",
+        "iPhone19,1", "iPhone19,2", "iPhone19,3", "iPhone19,4", "iPhone19,5", "iPhone19,6", "iPhone19,7", "iPhone19,8",
+        "iPad16,3", "iPad16,4", "iPad16,5", "iPad16,6"
+    ]
+    return aiSupportedModels.contains(activeName)
+}
+
+func isSpatialAudioQuadMicSupported() -> Bool {
+    let current = MobileGestaltView.machineName()
+    let original = currentOriginalMachineName()
+    let activeName = (current != original && !current.isEmpty) ? current : original
+    let quadMicModels: Set<String> = [
+        "iPhone17,1", "iPhone17,2", "iPhone17,3", "iPhone17,4", "iPhone17,5",
+        "iPhone18,1", "iPhone18,2", "iPhone18,3", "iPhone18,4", "iPhone18,5",
+        "iPhone19,1", "iPhone19,2", "iPhone19,3", "iPhone19,4", "iPhone19,5", "iPhone19,6", "iPhone19,7", "iPhone19,8"
+    ]
+    return quadMicModels.contains(activeName)
+}
+
+func isAppleIntelligenceDevice() -> Bool {
+    if #available(iOS 18.1, *) { return true }
+    return false
+}
+
+class GestaltStore: ObservableObject {
+    static let shared = GestaltStore()
+    @Published var mgCurrentDict: NSMutableDictionary = NSMutableDictionary()
+    @Published var lastResolutionError: MGCacheResolutionError? = nil
+    @Published var lastResolutionReport: String = ""
+
+    static func loadMutableDict(from url: URL) -> NSMutableDictionary? {
+        guard let data = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: data,
+                  options: [.mutableContainersAndLeaves],
+                  format: nil
+              ) as? NSMutableDictionary else {
+            return nil
+        }
+        return plist
+    }
+
+    private func ensureCacheExtraContainer() -> NSMutableDictionary {
+        if let existing = mgCurrentDict["CacheExtra"] as? NSMutableDictionary {
+            return existing
+        }
+        let created = NSMutableDictionary()
+        mgCurrentDict["CacheExtra"] = created
+        return created
+    }
 
     var cacheExtra: NSMutableDictionary {
-        if let ce = mgCurrentDict["CacheExtra"] as? NSMutableDictionary {
-            return ce
-        }
-        if let dict = mgCurrentDict["CacheExtra"] as? [String: Any] {
-            let mutable = NSMutableDictionary(dictionary: dict)
-            mgCurrentDict["CacheExtra"] = mutable
-            return mutable
-        }
-        let newCE = NSMutableDictionary()
-        mgCurrentDict["CacheExtra"] = newCE
-        return newCE
+        ensureCacheExtraContainer()
     }
 
-    init() {}
+    init() {
+        let fm = FileManager.default
+        let cacheDir = MGURL.fsGestaltURL.deletingLastPathComponent().path
+        _ = wq.grantAccess(path: cacheDir)
 
-    func originalCacheExtraValue(forKey key: String) -> Any? {
-        guard let ogDict = NSDictionary(contentsOf: MGURL.savedGestaltURL),
-              let ogCacheExtra = ogDict["CacheExtra"] as? NSDictionary else { return nil }
-        return ogCacheExtra[key]
-    }
-
-    func restoreOrRemoveKey(_ key: String) {
-        if let ogVal = originalCacheExtraValue(forKey: key) {
-            self.cacheExtra[key] = ogVal
-        } else {
-            self.cacheExtra.removeObject(forKey: key)
-        }
-    }
-
-    func disableBooleanExtraKey(_ key: String, enableValue: Int = 1) {
-        if let ogVal = originalCacheExtraValue(forKey: key) {
-            if let ogNum = ogVal as? NSNumber, ogNum.intValue == enableValue {
-                self.cacheExtra.removeObject(forKey: key)
-            } else {
-                self.cacheExtra[key] = ogVal
+        var loadedFromLive = false
+        if fm.fileExists(atPath: MGURL.fsGestaltURL.path),
+           let liveData = try? Data(contentsOf: MGURL.fsGestaltURL),
+           !liveData.isEmpty,
+           let liveDict = NSMutableDictionary(plistData: liveData) {
+            mgCurrentDict = liveDict
+            loadedFromLive = true
+            _ = try? mgEnsureOriginalBackupWithVault(liveData: liveData)
+            if !fm.fileExists(atPath: MGURL.preApplyGestaltURL.path) {
+                try? liveData.write(to: MGURL.preApplyGestaltURL, options: .atomic)
             }
-        } else {
-            self.cacheExtra.removeObject(forKey: key)
+        }
+
+        if !loadedFromLive {
+            if fm.fileExists(atPath: MGURL.savedGestaltURL.path) {
+                loadFromPlist(url: MGURL.savedGestaltURL)
+            } else if fm.fileExists(atPath: MGURL.fsGestaltURL.path) {
+                loadFromPlist(url: MGURL.fsGestaltURL)
+            }
+        }
+
+        if mgCurrentDict.count > 0 {
+            let savedOrig = NSDictionary(contentsOf: MGURL.savedGestaltURL)
+            MGCacheDataCoordinator.shared.recordBaselineIfNeeded(liveDict: mgCurrentDict, savedOriginalDict: savedOrig)
+            refreshCacheDataResolution()
         }
     }
 
-    func mgPullKeys(_ keys: [String], enableValue: Int = 1) {
-        for key in keys { disableBooleanExtraKey(key, enableValue: enableValue) }
+    @discardableResult
+    func refreshCacheDataResolution() -> Result<MGCacheDataLayout, MGCacheResolutionError> {
+        let savedOrig = NSDictionary(contentsOf: MGURL.savedGestaltURL)
+        MGCacheDataCoordinator.shared.recordBaselineIfNeeded(liveDict: mgCurrentDict, savedOriginalDict: savedOrig)
+        let result = MGCacheDataCoordinator.shared.libraryLayout()
+        switch result {
+        case .success:
+            lastResolutionError = nil
+        case .failure(let err):
+            lastResolutionError = err
+        }
+        lastResolutionReport = MGCacheDataCoordinator.shared.diagnosticReport(for: mgCurrentDict)
+        return result
     }
 
-    func isKeyEnabled(_ key: String, enableValue: Int = 1) -> Bool {
-        if let num = self.cacheExtra[key] as? NSNumber {
-            return num.intValue == enableValue
+    var isCacheDataResolvedAndSafe: Bool {
+        if case .success = MGCacheDataCoordinator.shared.resolveValidated(for: mgCurrentDict) {
+            return true
         }
         return false
     }
 
-    func isEnabled(_ keys: [String], enableValue: Int = 1) -> Bool {
-        guard !keys.isEmpty else { return false }
-        return keys.allSatisfy { self.isKeyEnabled($0, enableValue: enableValue) }
+    var isWapiSlotResolvedAndSafe: Bool {
+        if case .success = MGCacheDataCoordinator.shared.resolveValidated(for: mgCurrentDict, checkWapiSlot: true) {
+            return true
+        }
+        return false
     }
 
-    func strVal(forKey key: String) -> String {
-        return self.cacheExtra[key] as? String ?? ""
+    private func setBinarySlotValue(slotIndex: Int, enabled: Bool) -> Bool {
+        guard var cacheData = mgCurrentDict["CacheData"] as? Data else { return false }
+        let valOff = slotIndex * 8
+        let validOff = cacheData.count / 9 * 8 + slotIndex
+        guard validOff < cacheData.count, valOff + 8 <= cacheData.count else { return false }
+        guard cacheData[validOff] == 1 else { return false }
+        for pad in (valOff + 1)..<(valOff + 8) {
+            guard cacheData[pad] == 0 else { return false }
+        }
+        cacheData[valOff] = enabled ? 1 : 0
+        mgCurrentDict["CacheData"] = cacheData
+        return true
     }
 
-    func mgKeyBinding(_ keys: [String], defaultValue: Int = 0, enableValue: Int = 1) -> Binding<Bool> {
-        return Binding(
-            get: {
-                guard !keys.isEmpty else { return false }
-                return keys.allSatisfy { self.isKeyEnabled($0, enableValue: enableValue) }
-            },
-            set: { enabled in
-                self.objectWillChange.send()
-                for key in keys {
-                    if enabled {
-                        self.cacheExtra[key] = enableValue
-                    } else {
-                        self.disableBooleanExtraKey(key, enableValue: enableValue)
+    private func readBinarySlotValue(slotIndex: Int) -> Bool? {
+        guard let cacheData = mgCurrentDict["CacheData"] as? Data else { return nil }
+        let valOff = slotIndex * 8
+        let validOff = cacheData.count / 9 * 8 + slotIndex
+        guard validOff < cacheData.count, valOff + 8 <= cacheData.count, cacheData[validOff] == 1 else { return nil }
+        return cacheData[valOff] != 0
+    }
+
+    func isFeatureSlotSupported(_ key: String) -> Bool {
+        guard case .success(let layout) = refreshCacheDataResolution(),
+              let slotIdx = layout.featureSlotIndices[key],
+              let cacheData = mgCurrentDict["CacheData"] as? Data else { return false }
+        return layout.validateSingleBooleanSlot(slotIdx, in: cacheData)
+    }
+
+    func featureSlotState(forKey key: String) -> Bool? {
+        guard case .success(let layout) = refreshCacheDataResolution(),
+              let slotIdx = layout.featureSlotIndices[key] else { return nil }
+        return readBinarySlotValue(slotIndex: slotIdx)
+    }
+
+    func setFeatureSlotState(forKey key: String, enabled: Bool) -> Bool {
+        guard case .success(let layout) = refreshCacheDataResolution(),
+              let slotIdx = layout.featureSlotIndices[key] else { return false }
+        let ok = setBinarySlotValue(slotIndex: slotIdx, enabled: enabled)
+        if ok { objectWillChange.send() }
+        return ok
+    }
+
+    func applySlotRules(_ rules: [MGSlotRule]) -> Result<Void, MGCacheResolutionError> {
+        switch refreshCacheDataResolution() {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let layout):
+            for rule in rules {
+                guard let slotIdx = layout.featureSlotIndices[rule.key] else {
+                    if rule.required {
+                        return .failure(.invalidTargetDescriptor("Required slot \(rule.key) not found in system library."))
                     }
+                    continue
                 }
+                if rule.required {
+                    guard setBinarySlotValue(slotIndex: slotIdx, enabled: rule.targetValue) else {
+                        return .failure(.slotInvalid("Required slot \(rule.key) failed binary slot validation."))
+                    }
+                } else {
+                    _ = setBinarySlotValue(slotIndex: slotIdx, enabled: rule.targetValue)
+                }
+            }
+            objectWillChange.send()
+            return .success(())
+        }
+    }
+
+    func revertSlotRules(_ rules: [MGSlotRule]) {
+        guard case .success(let layout) = refreshCacheDataResolution() else { return }
+        let savedOrig = NSDictionary(contentsOf: MGURL.savedGestaltURL)
+        for rule in rules {
+            guard let slotIdx = layout.featureSlotIndices[rule.key] else { continue }
+            if let origVal = MGCacheDataCoordinator.shared.originalSlotValue(forKey: rule.key, layout: layout, savedOriginalDict: savedOrig) {
+                _ = setBinarySlotValue(slotIndex: slotIdx, enabled: origVal)
+            }
+        }
+        objectWillChange.send()
+    }
+
+    func isChinaCacheUnlocked() -> Bool {
+        guard case .success(let layout) = refreshCacheDataResolution(),
+              let gt = readBinarySlotValue(slotIndex: layout.greenTeaIndex),
+              let ngt = readBinarySlotValue(slotIndex: layout.notGreenTeaIndex) else { return false }
+        return !gt && ngt
+    }
+
+    func setChinaCacheUnlocked(_ unlock: Bool) -> Result<Void, MGCacheResolutionError> {
+        switch refreshCacheDataResolution() {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let layout):
+            let extra = cacheExtra
+            extra.removeObject(forKey: MGCacheDataLayout.greenTeaKey)
+            extra.removeObject(forKey: MGCacheDataLayout.notGreenTeaKey)
+            extra.removeObject(forKey: "green-tea")
+            extra.removeObject(forKey: "not-green-tea")
+
+            if unlock {
+                guard setBinarySlotValue(slotIndex: layout.greenTeaIndex, enabled: false),
+                      setBinarySlotValue(slotIndex: layout.notGreenTeaIndex, enabled: true) else {
+                    return .failure(.slotInvalid("Failed to write green-tea=false / not-green-tea=true into CacheData."))
+                }
+            } else {
+                let savedOrig = NSDictionary(contentsOf: MGURL.savedGestaltURL)
+                let baseline = MGCacheDataCoordinator.shared.originalFlags(for: layout, savedOriginalDict: savedOrig)
+                let origGT = baseline?.greenTea ?? true
+                let origNGT = baseline?.notGreenTea ?? false
+                guard setBinarySlotValue(slotIndex: layout.greenTeaIndex, enabled: origGT),
+                      setBinarySlotValue(slotIndex: layout.notGreenTeaIndex, enabled: origNGT) else {
+                    return .failure(.slotInvalid("Failed to restore original green-tea / not-green-tea values in CacheData."))
+                }
+            }
+
+            if case .failure(let vErr) = MGCacheDataCoordinator.shared.validateTransition(
+                from: NSDictionary(contentsOf: MGURL.preApplyGestaltURL) ?? mgCurrentDict,
+                to: mgCurrentDict,
+                using: layout
+            ) {
+                return .failure(vErr)
+            }
+            objectWillChange.send()
+            return .success(())
+        }
+    }
+
+    func isWapiConvertedToWifi() -> Bool {
+        guard case .success(let layout) = refreshCacheDataResolution(),
+              let wIdx = layout.wapiIndex,
+              let wVal = readBinarySlotValue(slotIndex: wIdx) else { return false }
+        return !wVal
+    }
+
+    func setWapiConvertedToWifi(_ toWifi: Bool) -> Result<Void, MGCacheResolutionError> {
+        switch refreshCacheDataResolution() {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let layout):
+            guard let wIdx = layout.wapiIndex else {
+                return .failure(.invalidTargetDescriptor("Current system library has no wapi slot descriptor."))
+            }
+            let extra = cacheExtra
+            extra.removeObject(forKey: MGCacheDataLayout.wapiKey)
+            extra.removeObject(forKey: "wapi")
+
+            if toWifi {
+                guard setBinarySlotValue(slotIndex: wIdx, enabled: false) else {
+                    return .failure(.slotInvalid("Failed to write wapi=false into CacheData."))
+                }
+            } else {
+                let savedOrig = NSDictionary(contentsOf: MGURL.savedGestaltURL)
+                let baseline = MGCacheDataCoordinator.shared.originalFlags(for: layout, savedOriginalDict: savedOrig)
+                let origWapi = baseline?.wapi ?? true
+                guard setBinarySlotValue(slotIndex: wIdx, enabled: origWapi) else {
+                    return .failure(.slotInvalid("Failed to restore original wapi value in CacheData."))
+                }
+            }
+            objectWillChange.send()
+            return .success(())
+        }
+    }
+
+    func isMediaHealthSlotSupported(_ key: String) -> Bool {
+        return isFeatureSlotSupported(key)
+    }
+
+    func mediaHealthSlotEnabled(_ key: String) -> Bool {
+        return featureSlotState(forKey: key) ?? false
+    }
+
+    func setMediaHealthSlot(_ key: String, enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        guard setFeatureSlotState(forKey: key, enabled: enabled) else {
+            return .failure(.slotInvalid("Slot \(key) is unavailable or invalid on current system."))
+        }
+        return .success(())
+    }
+
+    func isSpatialAudioEnabled() -> Bool {
+        let rec = featureSlotState(forKey: MGCacheDataLayout.spatialAudioRecKey) ?? false
+        let ft = featureSlotState(forKey: MGCacheDataLayout.spatialFaceTimeAudioKey) ?? false
+        return rec || ft
+    }
+
+    func setSpatialAudioEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        let okFT = setFeatureSlotState(forKey: MGCacheDataLayout.spatialFaceTimeAudioKey, enabled: enabled)
+        let okRec: Bool
+        if enabled {
+            okRec = isSpatialAudioQuadMicSupported() ? setFeatureSlotState(forKey: MGCacheDataLayout.spatialAudioRecKey, enabled: true) : true
+        } else {
+            okRec = setFeatureSlotState(forKey: MGCacheDataLayout.spatialAudioRecKey, enabled: false)
+        }
+        if !okFT && !okRec {
+            return .failure(.slotInvalid("Spatial audio slots are unavailable or invalid on current system."))
+        }
+        return .success(())
+    }
+
+    func isShutterMuteUnlocked() -> Bool {
+        let relax = featureSlotState(forKey: MGCacheDataLayout.shutterRelaxationKey) ?? false
+        let kbPreserve = featureSlotState(forKey: MGCacheDataLayout.shutterKeyboardMutePreserveKey) ?? true
+        let legPreserve = featureSlotState(forKey: MGCacheDataLayout.shutterLegacyMutePreserveKey) ?? true
+        return relax && !kbPreserve && !legPreserve
+    }
+
+    func setShutterMuteUnlocked(_ unlock: Bool) -> Result<Void, MGCacheResolutionError> {
+        if unlock {
+            let rules = [
+                MGSlotRule(key: MGCacheDataLayout.shutterRelaxationKey, targetValue: true, required: true),
+                MGSlotRule(key: MGCacheDataLayout.shutterKeyboardMutePreserveKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.shutterLegacyMutePreserveKey, targetValue: false, required: false)
+            ]
+            return applySlotRules(rules)
+        } else {
+            let rules = [
+                MGSlotRule(key: MGCacheDataLayout.shutterRelaxationKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.shutterKeyboardMutePreserveKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.shutterLegacyMutePreserveKey, targetValue: true, required: false)
+            ]
+            revertSlotRules(rules)
+            return .success(())
+        }
+    }
+
+    func isPhotoTonePipelineEnabled() -> Bool {
+        let p1 = featureSlotState(forKey: MGCacheDataLayout.photosLocalLightKey) ?? false
+        let p2 = featureSlotState(forKey: MGCacheDataLayout.toneMappingKey) ?? false
+        let p3 = featureSlotState(forKey: MGCacheDataLayout.hdrDeferredProcessingKey) ?? false
+        return p1 && p2 && p3
+    }
+
+    func setPhotoTonePipelineEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        if enabled {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.photosLocalLightKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.toneMappingKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hdrDeferredProcessingKey, targetValue: true, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.photosLocalLightKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.toneMappingKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hdrDeferredProcessingKey, targetValue: false, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func isSpatialStereoVideoEnabled() -> Bool {
+        let s1 = featureSlotState(forKey: MGCacheDataLayout.spatialOverCaptureKey) ?? false
+        let s2 = featureSlotState(forKey: MGCacheDataLayout.stereoAudioRecKey) ?? false
+        let s3 = featureSlotState(forKey: MGCacheDataLayout.p3VideoRecKey) ?? false
+        return s1 && s2 && s3
+    }
+
+    func setSpatialStereoVideoEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        if enabled {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.spatialOverCaptureKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.stereoAudioRecKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.p3VideoRecKey, targetValue: true, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.spatialOverCaptureKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.stereoAudioRecKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.p3VideoRecKey, targetValue: false, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func isCameraControlSuiteEnabled() -> Bool {
+        let c1 = featureSlotState(forKey: MGCacheDataLayout.camButtonKey) ?? false
+        let c2 = featureSlotState(forKey: MGCacheDataLayout.touchSensitiveCamControlKey) ?? false
+        let c3 = featureSlotState(forKey: MGCacheDataLayout.hardwareDetentsKey) ?? false
+        let c4 = featureSlotState(forKey: MGCacheDataLayout.cameraHapticsKey) ?? false
+        return c1 && c2 && c3 && c4
+    }
+
+    func setCameraControlSuiteEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        if enabled {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.camButtonKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.touchSensitiveCamControlKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hardwareDetentsKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.cameraHapticsKey, targetValue: true, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.camButtonKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.touchSensitiveCamControlKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hardwareDetentsKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.cameraHapticsKey, targetValue: false, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func isLegacyBatteryInfoEnabled() -> Bool {
+        let b1 = featureSlotState(forKey: MGCacheDataLayout.legacyBatteryInfoKey) ?? false
+        let b2 = featureSlotState(forKey: MGCacheDataLayout.legacyDynamicEndOfChargeKey) ?? false
+        return b1 && b2
+    }
+
+    func setLegacyBatteryInfoEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        if enabled {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.legacyBatteryInfoKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.legacyDynamicEndOfChargeKey, targetValue: true, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.legacyBatteryInfoKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.legacyDynamicEndOfChargeKey, targetValue: false, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func isHighLuminanceAODEnabled() -> Bool {
+        let a1 = featureSlotState(forKey: MGCacheDataLayout.highLuminanceAODKey) ?? false
+        let a2 = featureSlotState(forKey: MGCacheDataLayout.aodFlipbookKey) ?? false
+        return a1 && a2
+    }
+
+    func setHighLuminanceAODEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        if enabled {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.highLuminanceAODKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.aodFlipbookKey, targetValue: true, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.highLuminanceAODKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.aodFlipbookKey, targetValue: false, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func isHearingAidSuiteEnabled() -> Bool {
+        let h1 = featureSlotState(forKey: MGCacheDataLayout.hearingAidEQKey) ?? false
+        let h2 = featureSlotState(forKey: MGCacheDataLayout.hearingAidLEKey) ?? false
+        let h3 = featureSlotState(forKey: MGCacheDataLayout.hearingAidPowerRedKey) ?? false
+        return h1 && h2 && h3
+    }
+
+    func setHearingAidSuiteEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        if enabled {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.hearingAidEQKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hearingAidLEKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hearingAidPowerRedKey, targetValue: true, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.hearingAidEQKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hearingAidLEKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.hearingAidPowerRedKey, targetValue: false, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func isWorkoutUltraSuiteEnabled() -> Bool {
+        let w1 = featureSlotState(forKey: MGCacheDataLayout.workoutUltraKey) ?? false
+        let w2 = featureSlotState(forKey: MGCacheDataLayout.timeInDaylightKey) ?? false
+        return w1 && w2
+    }
+
+    func setWorkoutUltraSuiteEnabled(_ enabled: Bool) -> Result<Void, MGCacheResolutionError> {
+        if enabled {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.workoutUltraKey, targetValue: true, required: false),
+                MGSlotRule(key: MGCacheDataLayout.timeInDaylightKey, targetValue: true, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.workoutUltraKey, targetValue: false, required: false),
+                MGSlotRule(key: MGCacheDataLayout.timeInDaylightKey, targetValue: false, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func isUSBloodOxygenUnlocked() -> Bool {
+        if let val = featureSlotState(forKey: MGCacheDataLayout.usBloodOxygenKey) {
+            return !val
+        }
+        return false
+    }
+
+    func setUSBloodOxygenUnlocked(_ unlock: Bool) -> Result<Void, MGCacheResolutionError> {
+        if unlock {
+            return applySlotRules([
+                MGSlotRule(key: MGCacheDataLayout.usBloodOxygenKey, targetValue: false, required: false)
+            ])
+        } else {
+            revertSlotRules([
+                MGSlotRule(key: MGCacheDataLayout.usBloodOxygenKey, targetValue: true, required: false)
+            ])
+            return .success(())
+        }
+    }
+
+    func loadFromPlist(url: URL) {
+        if let mutable = Self.loadMutableDict(from: url) {
+            mgCurrentDict = mutable
+            refreshCacheDataResolution()
+        }
+    }
+
+    func saveToPlist(url: URL) throws {
+        let data = try PropertyListSerialization.data(fromPropertyList: mgCurrentDict, format: .binary, options: 0)
+        try data.write(to: url, options: .atomic)
+    }
+
+    func mgKeyBinding(_ keys: [String]) -> Binding<Bool> {
+        let extra = cacheExtra
+        return Binding<Bool>(
+            get: {
+                for key in keys {
+                    if let val = extra[key] as? NSNumber, val.boolValue { return true }
+                }
+                return false
+            },
+            set: { newVal in
+                for key in keys {
+                    extra[key] = newVal ? NSNumber(value: 1) : NSNumber(value: 0)
+                }
+                self.objectWillChange.send()
+            }
+        )
+    }
+
+    func mgByteBinding(key: String) -> Binding<Bool> {
+        let extra = cacheExtra
+        return Binding<Bool>(
+            get: {
+                if let val = extra[key] as? NSNumber { return val.intValue != 0 }
+                return false
+            },
+            set: { newVal in
+                extra[key] = NSNumber(value: newVal ? 1 : 0)
+                self.objectWillChange.send()
             }
         )
     }
 
     func mgTrollPadBinding() -> Binding<Bool> {
-        return Binding(
-            get: {
-                guard let firstKey = MGKey.ipadosCacheEx.first else { return false }
-                return (self.cacheExtra[firstKey] as? NSNumber)?.intValue == 1
-            },
-            set: { enabled in
+        return Binding<Bool>(
+            get: { mgIsIPadOSLikeMode(self.mgCurrentDict) },
+            set: { newVal in
+                _ = self.mgSetiPadOS(enable: newVal)
                 self.objectWillChange.send()
-                _ = self.mgSetiPadOS(enable: enabled)
             }
         )
+    }
+
+    func isEnabled(_ keys: [String]) -> Bool {
+        let extra = cacheExtra
+        for key in keys {
+            if let val = extra[key] as? NSNumber, val.boolValue { return true }
+        }
+        return false
     }
 
     func mgSetiPadOS(enable: Bool) -> Bool {
-        guard let cacheData = mgCurrentDict["CacheData"] as? Data else {
-            print("❌ Lỗi: Không đọc được CacheData")
-            return false
-        }
-
-        let hexString = cacheData.map { String(format: "%02x", $0) }.joined()
-        if hexString.count <= 1616 {
-            print("❌ Lỗi: CacheData quá ngắn")
-            return false
-        }
-
-        let sliceStart = 1616
-        let sliceLength = min(200, hexString.count - 1616)
-        let startIndex = hexString.index(hexString.startIndex, offsetBy: sliceStart)
-        let endIndex = hexString.index(startIndex, offsetBy: sliceLength)
-        let slice = String(hexString[startIndex..<endIndex])
-
-        let pattern = "0+(?:5555)*([0-9a-f]{4})"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            print("❌ Lỗi: Regex không hợp lệ")
-            return false
-        }
-
-        var marker: Int? = nil
-        let nsRange = NSRange(slice.startIndex..<slice.endIndex, in: slice)
-        regex.enumerateMatches(in: slice, options: [], range: nsRange) { (match, _, stop) in
-            guard let match = match, let r = Range(match.range(at: 1), in: slice) else { return }
-            let value = String(slice[r])
-            let nonzeroCount = value.filter { $0 != "0" }.count
-            if nonzeroCount >= 3 {
-                marker = sliceStart + slice.distance(from: slice.startIndex, to: r.lowerBound)
-                stop.pointee = true
+        let extra = cacheExtra
+        if enable {
+            extra["uKc7FPnEO++lVhHWHFlGbQ"] = NSNumber(value: 1)
+            extra["mG0AnH/Vy1veoqoLRAIgTA"] = NSNumber(value: 1)
+            extra["UCG5MkVahJxG1YULbbd5Bg"] = NSNumber(value: 1)
+            extra["ZYqko/XM5zD3XBfN5RmaXA"] = NSNumber(value: 1)
+            extra["nVh/gwNpy7Jv1NOk00CMrw"] = NSNumber(value: 1)
+            extra["qeaj75wk3HF4DwQ8qbIi7g"] = NSNumber(value: 1)
+            extra[MGKey.deviceClassNumber] = NSNumber(value: 3)
+            extra[MGKey.deviceClass] = "iPad"
+        } else {
+            for key in MGKey.ipadosCacheEx {
+                extra.removeObject(forKey: key)
             }
-        }
-
-        guard let markerPos = marker else {
-            print("❌ Lỗi: Không tìm thấy iPadOS marker trong CacheData")
-            return false
-        }
-
-        let rightPos = markerPos + 13
-        let leftPos = markerPos - 67
-
-        guard leftPos > 0, rightPos < hexString.count - 1 else {
-            print("❌ Lỗi: Offset của marker nằm ngoài phạm vi")
-            return false
-        }
-
-        func charAt(_ index: Int) -> Character {
-            return hexString[hexString.index(hexString.startIndex, offsetBy: index)]
-        }
-
-        for pos in [leftPos, rightPos] {
-            let c = charAt(pos)
-            if (c != "1" && c != "3") || charAt(pos - 1) != "0" || charAt(pos + 1) != "0" {
-                print("❌ Lỗi: Xác thực marker iPadOS thất bại; không có thay đổi nào được thực hiện")
-                return false
-            }
-        }
-
-        var newHexArray = Array(hexString)
-        newHexArray[leftPos] = enable ? "3" : "1"
-        let newHexString = String(newHexArray)
-
-        var newData = Data(capacity: newHexString.count / 2)
-        var index = newHexString.startIndex
-        while index < newHexString.endIndex {
-            let nextIndex = newHexString.index(index, offsetBy: 2)
-            guard let byte = UInt8(newHexString[index..<nextIndex], radix: 16) else {
-                print("❌ Lỗi: Không thể chuyển hex thành byte")
-                return false
-            }
-            newData.append(byte)
-            index = nextIndex
-        }
-
-        self.mgCurrentDict["CacheData"] = newData
-        for key in MGKey.ipadosCacheEx {
-            if enable {
-                self.cacheExtra[key] = 1
-            } else {
-                self.cacheExtra.removeObject(forKey: key)
-            }
+            extra[MGKey.deviceClassNumber] = NSNumber(value: 1)
+            extra[MGKey.deviceClass] = "iPhone"
         }
         return true
-    }
-
-    var preferredRegionUnlockMode: MGRegionUnlockMode {
-        get {
-            let raw = UserDefaults.standard.string(forKey: MGRegionUnlockMode.defaultsKey) ?? MGRegionUnlockMode.fullUS.rawValue
-            return MGRegionUnlockMode(rawValue: raw) ?? .fullUS
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: MGRegionUnlockMode.defaultsKey)
-        }
-    }
-
-    var currentRegionUnlockMode: MGRegionUnlockMode {
-        if (self.cacheExtra[MGKey.regionCode] as? String) == "LL" {
-            return ((self.cacheExtra[MGKey.regionSysconfig] as? String) == "LL/A") ? .fullUS : .regionCodeOnly
-        }
-        return preferredRegionUnlockMode
-    }
-
-    func mgRegionRestrictionsBinding() -> Binding<Bool> {
-        return Binding<Bool>(
-            get: { return self.cacheExtra[MGKey.regionCode] as? String == "LL" },
-            set: { enabled in
-                self.objectWillChange.send()
-                if enabled {
-                    Alertinator.shared.alert(title: L("解除地区限制提示"), body: MGMsg.region)
-                    self.applyRegionUnlock(mode: self.preferredRegionUnlockMode)
-                } else {
-                    self.restoreOrRemoveKey(MGKey.regionCode)
-                    self.restoreOrRemoveKey(MGKey.regionInfo)
-                    self.restoreOrRemoveKey(MGKey.regionSysconfig)
-                    self.restoreOrRemoveKey(MGKey.regModelNumber)
-                }
-            }
-        )
-    }
-
-    func applyRegionUnlock(mode: MGRegionUnlockMode) {
-        self.cacheExtra[MGKey.regionCode] = "LL"
-        switch mode {
-        case .fullUS:
-            self.cacheExtra[MGKey.regionSysconfig] = "LL/A"
-            if self.originalCacheExtraValue(forKey: MGKey.regionInfo) != nil {
-                self.cacheExtra[MGKey.regionInfo] = "LL/A"
-            } else {
-                self.cacheExtra.removeObject(forKey: MGKey.regionInfo)
-            }
-        case .regionCodeOnly:
-            self.restoreOrRemoveKey(MGKey.regionInfo)
-            self.restoreOrRemoveKey(MGKey.regionSysconfig)
-            self.restoreOrRemoveKey(MGKey.regModelNumber)
-        }
     }
 }
 
-extension GestaltStore {
-    static func loadMutableDict(from url: URL) -> NSMutableDictionary? {
-        guard let data = try? Data(contentsOf: url),
-              let d = try? PropertyListSerialization.propertyList(
-                  from: data,
-                  options: [.mutableContainersAndLeaves],
-                  format: nil
-              ) as? NSMutableDictionary else { return nil }
-        return d
-    }
-
-    func loadFromPlist(url: URL) {
-        if let d = Self.loadMutableDict(from: url) {
-            mgCurrentDict = d
-            objectWillChange.send()
+private extension NSDictionary {
+    convenience init?(plistData data: Data) {
+        guard let obj = try? PropertyListSerialization.propertyList(
+            from: data,
+            options: [.mutableContainersAndLeaves],
+            format: nil
+        ) as? NSDictionary else {
+            return nil
         }
+        self.init(dictionary: obj)
     }
+}
 
-    func mgByteBinding(key: String, enableValue: UInt8 = 1, disableValue: UInt8 = 0) -> Binding<Bool> {
-        return mgKeyBinding([key])
-    }
-
-    func applyDynamicIsland(type: Int, customValue: Int? = nil) -> Bool {
-        let subtypes = [0, 2436, 2556, 2796, 2976, 2622, 2868, 2736, 2662]
-        let ce = cacheExtra
-        if type == 0 {
-            (ce[MGKey.artwork] as? NSMutableDictionary)?.removeObject(forKey: "ArtworkDeviceSubType")
-        } else if type > 0 && type < subtypes.count {
-            let art = (ce[MGKey.artwork] as? NSMutableDictionary) ?? NSMutableDictionary()
-            art["ArtworkDeviceSubType"] = subtypes[type]
-            ce[MGKey.artwork] = art
+private extension NSMutableDictionary {
+    convenience init?(plistData data: Data) {
+        guard let obj = try? PropertyListSerialization.propertyList(
+            from: data,
+            options: [.mutableContainersAndLeaves],
+            format: nil
+        ) as? NSMutableDictionary else {
+            return nil
         }
-        objectWillChange.send()
-        return true
+        self.init(dictionary: obj)
     }
 }
