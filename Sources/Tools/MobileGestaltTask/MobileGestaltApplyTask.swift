@@ -20,13 +20,62 @@ enum MobileGestaltApplyTask {
         }
     }
 
-    private static func ensureAccess() throws {
-        let dir = MGURL.fsGestaltURL.deletingLastPathComponent().path
-        if wq.hasActiveAccess(path: dir) { return }
-        let (ok, handle, msg) = wq.grantAccess(path: dir)
-        guard ok, handle > 0 else {
-            throw NSError(domain: "MG", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+    private static func ensureAccess(includeTargetFile: Bool = true) throws {
+        let targetURL = MGURL.fsGestaltURL
+        let dir = targetURL.deletingLastPathComponent().path
+
+        if !wq.hasActiveAccess(path: dir) {
+            let (okDir, _, _) = wq.grantAccess(path: dir, requireWrite: true, allowFsgetpathFallback: true)
+            if !okDir {
+                _ = wq.grantAccess(path: dir)
+            }
         }
+
+        if includeTargetFile {
+            let (okFile, _, _) = wq.grantAccess(path: targetURL.path, requireWrite: true, allowFsgetpathFallback: true)
+            if !okFile {
+                _ = wq.grantAccess(path: targetURL.path)
+            }
+            _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(dir)
+            _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(targetURL.path)
+        }
+
+        if !FileManager.default.isReadableFile(atPath: targetURL.path) && !wq.hasActiveAccess(path: dir) {
+            let (ok, handle, msg) = wq.grantAccess(path: dir)
+            guard ok, handle > 0 else {
+                throw NSError(domain: "MG", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+        }
+    }
+
+    private static func openWritableMGFileDescriptor(at path: String, createIfMissing: Bool = false) -> Int32 {
+        let stdPath = (path as NSString).standardizingPath
+        let parentDir = (stdPath as NSString).deletingLastPathComponent
+
+        _ = wq.grantAccess(path: parentDir, requireWrite: true, allowFsgetpathFallback: true)
+        _ = wq.grantAccess(path: stdPath, requireWrite: true, allowFsgetpathFallback: true)
+        _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(parentDir)
+        _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(stdPath)
+
+        let flags: Int32 = createIfMissing ? (O_RDWR | O_CREAT) : O_RDWR
+        let mode: mode_t = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH
+
+        var fd = createIfMissing ? Darwin.open(stdPath, flags, mode) : Darwin.open(stdPath, flags)
+        if fd >= 0 {
+            return fd
+        }
+
+        let (fsFd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
+            targetFile: stdPath,
+            requireWrite: true,
+            allowRecursiveWq: true
+        )
+        if fsFd >= 0 {
+            Darwin.close(Int32(truncatingIfNeeded: fsFd))
+        }
+
+        fd = createIfMissing ? Darwin.open(stdPath, flags, mode) : Darwin.open(stdPath, flags)
+        return fd
     }
 
     private static func sha256Hex(_ data: Data) -> String {
@@ -46,7 +95,7 @@ enum MobileGestaltApplyTask {
     }
 
     static func applyGestalt(store: GestaltStore, onLogUpdate: @escaping (String) -> Void) async throws {
-        try ensureAccess()
+        try ensureAccess(includeTargetFile: true)
 
         let liveURL = MGURL.fsGestaltURL
         guard FileManager.default.fileExists(atPath: liveURL.path) else {
@@ -153,19 +202,20 @@ enum MobileGestaltApplyTask {
         await emitDetail(String(format: L("mg_log_new_size"), finalData.count, liveData.count), onLogUpdate: onLogUpdate)
 
         await emitStep(L("mg_log_writing"), onLogUpdate: onLogUpdate)
-        let fd = open(onDeviceMGPath, O_RDWR)
+        let fd = openWritableMGFileDescriptor(at: onDeviceMGPath, createIfMissing: false)
         guard fd >= 0 else {
-            let msg = L("mg_err_open_failed")
+            let errNo = errno
+            let msg = "\(L("mg_err_open_failed")) (errno: \(errNo) - \(String(cString: strerror(errNo))))"
             await MainActor.run { GLOBAL_LOG.error(msg) }
             throw NSError(domain: "MG", code: -20, userInfo: [NSLocalizedDescriptionKey: msg])
         }
-        defer { close(fd) }
+        defer { Darwin.close(fd) }
 
-        let oldSize = lseek(fd, 0, SEEK_END)
+        let oldSize = Darwin.lseek(fd, 0, SEEK_END)
 
         let written = finalData.withUnsafeBytes { ptr -> Int in
             guard let base = ptr.baseAddress else { return -1 }
-            return pwrite(fd, base, finalData.count, 0)
+            return Darwin.pwrite(fd, base, finalData.count, 0)
         }
 
         guard written == finalData.count else {
@@ -175,11 +225,11 @@ enum MobileGestaltApplyTask {
         }
 
         if oldSize > off_t(finalData.count) {
-            ftruncate(fd, off_t(finalData.count))
+            Darwin.ftruncate(fd, off_t(finalData.count))
         }
 
-        if fcntl(fd, F_FULLFSYNC) == -1 {
-            fsync(fd)
+        if Darwin.fcntl(fd, F_FULLFSYNC) == -1 {
+            Darwin.fsync(fd)
             await emitDetail(L("mg_log_fullfsync_failed"), onLogUpdate: onLogUpdate)
         } else {
             await emitDetail(L("mg_log_fullfsync_success"), onLogUpdate: onLogUpdate)
@@ -202,7 +252,7 @@ enum MobileGestaltApplyTask {
     }
 
     static func restoreGestalt(onLogUpdate: @escaping (String) -> Void) async throws {
-        try ensureAccess()
+        try ensureAccess(includeTargetFile: true)
 
         let liveURL = MGURL.fsGestaltURL
         if !FileManager.default.fileExists(atPath: MGURL.savedGestaltURL.path),
@@ -225,18 +275,19 @@ enum MobileGestaltApplyTask {
             }
 
             await emitStep(L("mg_log_writing"), onLogUpdate: onLogUpdate)
-            let fd = open(onDeviceMGPath, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+            let fd = openWritableMGFileDescriptor(at: onDeviceMGPath, createIfMissing: true)
             guard fd >= 0 else {
-                let msg = L("mg_err_open_failed")
+                let errNo = errno
+                let msg = "\(L("mg_err_open_failed")) (errno: \(errNo) - \(String(cString: strerror(errNo))))"
                 await MainActor.run { GLOBAL_LOG.error(msg) }
                 throw NSError(domain: "MG", code: -31, userInfo: [NSLocalizedDescriptionKey: msg])
             }
-            defer { close(fd) }
+            defer { Darwin.close(fd) }
 
-            let oldSize = lseek(fd, 0, SEEK_END)
+            let oldSize = Darwin.lseek(fd, 0, SEEK_END)
             let written = savedData.withUnsafeBytes { ptr -> Int in
                 guard let base = ptr.baseAddress else { return -1 }
-                return pwrite(fd, base, savedData.count, 0)
+                return Darwin.pwrite(fd, base, savedData.count, 0)
             }
             guard written == savedData.count else {
                 let msg = String(format: L("mg_err_pwrite_failed"), written, savedData.count)
@@ -244,10 +295,10 @@ enum MobileGestaltApplyTask {
                 throw NSError(domain: "MG", code: -32, userInfo: [NSLocalizedDescriptionKey: msg])
             }
             if oldSize > off_t(savedData.count) {
-                ftruncate(fd, off_t(savedData.count))
+                Darwin.ftruncate(fd, off_t(savedData.count))
             }
-            if fcntl(fd, F_FULLFSYNC) == -1 {
-                fsync(fd)
+            if Darwin.fcntl(fd, F_FULLFSYNC) == -1 {
+                Darwin.fsync(fd)
             }
 
             let readback = try Data(contentsOf: liveURL)
