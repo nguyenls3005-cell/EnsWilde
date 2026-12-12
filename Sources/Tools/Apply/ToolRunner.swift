@@ -41,6 +41,7 @@ private enum RunnerSandboxHelper {
 
     @discardableResult
     static func grantReadAccess(for path: String) -> String? {
+        installWQGrantCallbackIfNeeded()
         for p in candidatePaths(for: path) {
             let parent = (p as NSString).deletingLastPathComponent
             if !parent.isEmpty && parent != "/" {
@@ -303,11 +304,14 @@ class ToolRunner: ObservableObject {
             }
 
             let zPatch = zPatchStore.shared
-            if zPatch.isTweakEnabled || zPatch.pendingApply || zPatch.patches.contains(where: { $0.pendingRevert }) {
+            let hasExplicitRevert = zPatch.patches.contains(where: { $0.pendingRevert })
+            if zPatch.isTweakEnabled || hasExplicitRevert {
                 onLogUpdate(">> Applying zPatch Custom...")
-                try applyZPatchDirectly(store: zPatch, onLog: onLogUpdate)
+                try applyZPatchDirectly(store: zPatch, allowEnabledPatches: zPatch.isTweakEnabled, onLog: onLogUpdate)
                 onLogUpdate(">> zPatch Custom Done.")
                 await paceStep()
+            } else if zPatch.pendingApply {
+                zPatch.clearPendingApply()
             }
 
             state = .success
@@ -321,12 +325,19 @@ class ToolRunner: ObservableObject {
         }
     }
 
-    private func applyZPatchDirectly(store: zPatchStore, onLog: @escaping (String) -> Void) throws {
+    private func applyZPatchDirectly(store: zPatchStore, allowEnabledPatches: Bool, onLog: @escaping (String) -> Void) throws {
+        installWQGrantCallbackIfNeeded()
+        wq_load_display_names()
+
         let fm = FileManager.default
-        let activeIndices = store.patches.indices.filter { store.patches[$0].isEnabled || store.patches[$0].pendingRevert }
+        let activeIndices = store.patches.indices.filter { idx in
+            let item = store.patches[idx]
+            return item.pendingRevert || (allowEnabledPatches && item.isEnabled)
+        }
 
         guard !activeIndices.isEmpty else {
             onLog("[zPatch] Không có patch nào đang bật.")
+            store.clearPendingApply()
             return
         }
 
@@ -334,6 +345,11 @@ class ToolRunner: ObservableObject {
 
         for idx in activeIndices {
             var patch = updatedPatches[idx]
+            let cleanBID = zPatchItem.normalizedBundleID(patch.bundleID)
+            if !cleanBID.isEmpty {
+                patch.bundleID = cleanBID
+            }
+            let appLabel = zPatchItem.resolveDisplayName(for: patch.bundleID)
             let cleanRel = Self.normalizeRelativePath(patch.relativeDestPath)
             patch.relativeDestPath = cleanRel
 
@@ -342,7 +358,7 @@ class ToolRunner: ObservableObject {
                 throw NSError(
                     domain: "zPatchCustom",
                     code: -51,
-                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Không tìm thấy thư mục container cho \(patch.bundleID)"]
+                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Không tìm thấy thư mục container cho \(appLabel) (\(patch.bundleID))"]
                 )
             }
 
@@ -356,14 +372,14 @@ class ToolRunner: ObservableObject {
                     throw NSError(
                         domain: "zPatchCustom",
                         code: -52,
-                        userInfo: [NSLocalizedDescriptionKey: "[zPatch] Không có file backup để Revert cho \(patch.bundleID)"]
+                        userInfo: [NSLocalizedDescriptionKey: "[zPatch] Không có file backup để Revert cho \(appLabel) (\(patch.bundleID))"]
                     )
                 }
                 let backupData = try RunnerSandboxHelper.readData(at: backupPath)
                 try overwriteFileViaPwrite(data: backupData, destPath: destPath, destDir: destDir)
                 patch.pendingRevert = false
                 updatedPatches[idx] = patch
-                onLog("[zPatch] Đã Revert thành công: \(destPath) (\(backupData.count) bytes)")
+                onLog("[zPatch] Đã Revert \(appLabel) (\(patch.bundleID)) -> \(destPath) (\(backupData.count) bytes)")
                 continue
             }
 
@@ -371,7 +387,7 @@ class ToolRunner: ObservableObject {
                 throw NSError(
                     domain: "zPatchCustom",
                     code: -53,
-                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Chưa chọn file nguồn cho \(patch.bundleID)"]
+                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Chưa chọn file nguồn cho \(appLabel) (\(patch.bundleID))"]
                 )
             }
 
@@ -387,7 +403,7 @@ class ToolRunner: ObservableObject {
                 throw NSError(
                     domain: "zPatchCustom",
                     code: -54,
-                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Dữ liệu nguồn rỗng cho \(patch.bundleID)"]
+                    userInfo: [NSLocalizedDescriptionKey: "[zPatch] Dữ liệu nguồn rỗng cho \(appLabel) (\(patch.bundleID))"]
                 )
             }
 
@@ -404,7 +420,7 @@ class ToolRunner: ObservableObject {
 
             try overwriteFileViaPwrite(data: sourceData, destPath: destPath, destDir: destDir)
             updatedPatches[idx] = patch
-            onLog("[zPatch] Ghi đè thành công: \(destPath) (\(sourceData.count) bytes)")
+            onLog("[zPatch] Ghi đè \(appLabel) (\(patch.bundleID)) -> \(destPath) (\(sourceData.count) bytes)")
         }
 
         store.patches = updatedPatches
@@ -450,7 +466,8 @@ class ToolRunner: ObservableObject {
         }
 
         if !bid.isEmpty {
-            onLog("[zPatch] Đang dò container cho \(bid)...")
+            let appLabel = zPatchItem.resolveDisplayName(for: bid)
+            onLog("[zPatch] Đang dò container cho \(appLabel) (\(bid))...")
             if let foundPath = findDataContainerByScanningMetadata(targetBundleID: bid, relativeDestPath: patch.relativeDestPath) {
                 zPatchStore.shared.registerContainer(bundleID: bid, containerPath: foundPath)
                 onLog("[zPatch] Đã tìm thấy container: \(foundPath)")
@@ -483,6 +500,13 @@ class ToolRunner: ObservableObject {
             for dirPath in subDirs {
                 let uuid = (dirPath as NSString).lastPathComponent
                 guard UUID(uuidString: uuid) != nil else { continue }
+
+                if let lsBid = wq_bundle_id_for_container(dirPath) {
+                    let normLs = zPatchItem.normalizedBundleID(lsBid)
+                    if normLs.caseInsensitiveCompare(targetBundleID) == .orderedSame {
+                        return dirPath
+                    }
+                }
 
                 if let xattrBid = getBIDFromXattr(URL(fileURLWithPath: dirPath)) {
                     let normXattr = zPatchItem.normalizedBundleID(xattrBid)
