@@ -14,16 +14,12 @@ enum Hotd0gSolariumTask {
         }
     }
 
-    private static func writeViaHotd0g(data: Data, to targetURL: URL) throws {
-        let tmpURL = URL.documentsDirectory.appendingPathComponent("GlobalFeatureFlags_Solarium_Pending.plist")
-        try data.write(to: tmpURL, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: tmpURL) }
-
+    private static func writeGlobalPlist(data: Data, to targetURL: URL) throws {
         let targetDir = targetURL.deletingLastPathComponent().path
         _ = wq.grantAccess(path: targetDir)
         _ = wq.grantAccess(path: targetURL.path)
 
-        let res = hotd0g.writeFile(from: tmpURL.path, to: targetURL.path)
+        let res = writeFileAtomically(data, to: targetURL)
         if !res.0 {
             throw NSError(domain: "Hotd0gSolarium", code: -2, userInfo: [NSLocalizedDescriptionKey: res.1])
         }
@@ -100,11 +96,11 @@ enum Hotd0gSolariumTask {
         let outData = try PropertyListSerialization.data(fromPropertyList: rootDict, format: .binary, options: 0)
 
         await MainActor.run {
-            GLOBAL_LOG.step("Đang ghi Global.plist đã xoá Solarium bằng hotd0g...")
-            onLogUpdate("Đang ghi Global.plist đã xoá Solarium bằng hotd0g...")
+            GLOBAL_LOG.step("Đang ghi Global.plist đã xoá Solarium...")
+            onLogUpdate("Đang ghi Global.plist đã xoá Solarium...")
         }
 
-        try writeViaHotd0g(data: outData, to: globalPlistURL)
+        try writeGlobalPlist(data: outData, to: globalPlistURL)
 
         let readback = try Data(contentsOf: globalPlistURL)
         guard readback == outData else {
@@ -131,12 +127,12 @@ enum Hotd0gSolariumTask {
         }
 
         await MainActor.run {
-            GLOBAL_LOG.step("Đang khôi phục Global.plist từ bản sao lưu bằng hotd0g...")
-            onLogUpdate("Đang khôi phục Global.plist từ bản sao lưu bằng hotd0g...")
+            GLOBAL_LOG.step("Đang khôi phục Global.plist từ bản sao lưu...")
+            onLogUpdate("Đang khôi phục Global.plist từ bản sao lưu...")
         }
 
         let backupData = try Data(contentsOf: backupPlistURL)
-        try writeViaHotd0g(data: backupData, to: globalPlistURL)
+        try writeGlobalPlist(data: backupData, to: globalPlistURL)
 
         let doneMsg = "Đã khôi phục Global.plist từ bản sao lưu. Hãy respring để áp dụng."
         await MainActor.run {
