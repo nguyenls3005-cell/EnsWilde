@@ -4,11 +4,11 @@ struct DisableCallRecordingSoundView: View {
     @ObservedObject var toolStore: ToolStore
     @AppStorage("ShowApplyTab") private var showApplyTab: Bool = false
     @Environment(\.dismiss) var dismiss
-    
+
     @State private var showSavedAlert = false
     @State private var isRestoring = false
     @State private var restoreError: String?
-    
+
     @StateObject private var vm = DisableCallRecordingSoundViewModel()
 
     var body: some View {
@@ -74,7 +74,7 @@ struct DisableCallRecordingSoundView: View {
                 }
                 .disabled(!toolStore.disableCallRecordingSoundEnabled)
             }
-            
+
             // PHẦN 3: NÚT RESTORE
             Section {
                 Button(role: .destructive) {
@@ -114,7 +114,7 @@ struct DisableCallRecordingSoundView: View {
             Text(restoreError ?? "")
         }
     }
-    
+
     private func restoreSounds() {
         isRestoring = true
         Task {
@@ -125,7 +125,7 @@ struct DisableCallRecordingSoundView: View {
                 await MainActor.run {
                     toolStore.disableCallRecordingSoundEnabled = false
                     isRestoring = false
-                    showSavedAlert = true 
+                    showSavedAlert = true
                 }
             } catch {
                 await MainActor.run {
