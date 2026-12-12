@@ -1,411 +1,257 @@
+//
+//  DisableCallRecordingSoundViewModel.swift
+//  EnsWilde
+//
+
 import Foundation
-import Darwin
+import SwiftUI
+
+private enum CallRecHotd0gBridge {
+    private static func asDict(_ raw: Any?) -> [String: Any] {
+        guard let dict = raw as? [AnyHashable: Any] else { return [:] }
+        var out: [String: Any] = [:]
+        out.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            if let key = k as? String { out[key] = v }
+        }
+        return out
+    }
+
+    static func ensureConnected() throws {
+        let conn = asDict(hd_connect())
+        guard conn["ok"] as? Bool == true else {
+            let err = (conn["error"] as? String)
+                ?? (conn["detail"] as? String)
+                ?? "hd_connect() trả về ok = false"
+            throw NSError(
+                domain: "Hotd0g",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Kết nối hotd0g XPC thất bại: \(err)"]
+            )
+        }
+    }
+
+    private static func normalizedPrivate(_ path: String) -> String {
+        let std = (path as NSString).standardizingPath
+        if std.hasPrefix("/var/") {
+            return "/private" + std
+        }
+        return std
+    }
+
+    private static func isMediaOrContainer(_ path: String) -> Bool {
+        let priv = normalizedPrivate(path)
+        return priv == "/private/var/mobile/Media" ||
+               priv.hasPrefix("/private/var/mobile/Media/") ||
+               priv.hasPrefix("/private/var/mobile/Containers/")
+    }
+
+    private static func trySingleGrant(for candidatePath: String) -> (ok: Bool, resolved: String, detail: String) {
+        let grant: [String: Any]
+        let resolvedKey: String
+
+        if isMediaOrContainer(candidatePath) {
+            grant = asDict(hd_photos_grant(candidatePath))
+            resolvedKey = "url"
+        } else {
+            let fidRes = asDict(hd_fid_grant(candidatePath))
+            if fidRes["ok"] as? Bool == true {
+                grant = fidRes
+                resolvedKey = "resolved"
+            } else {
+                let bmRes = asDict(hd_grant(candidatePath))
+                if bmRes["ok"] as? Bool == true {
+                    grant = bmRes
+                    resolvedKey = "resolvedPath"
+                } else {
+                    let fidErr = (fidRes["error"] as? String) ?? (fidRes["detail"] as? String) ?? "fid grant failed"
+                    let bmErr = (bmRes["error"] as? String) ?? (bmRes["detail"] as? String) ?? "bookmark grant failed"
+                    return (false, candidatePath, "fid: \(fidErr) | bm: \(bmErr)")
+                }
+            }
+        }
+
+        let ok = grant["ok"] as? Bool == true
+        let rawResolved = (grant[resolvedKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolved = rawResolved.isEmpty ? candidatePath : rawResolved
+        let detail = (grant["error"] as? String) ?? (grant["detail"] as? String) ?? ""
+        return (ok, resolved, detail)
+    }
+
+    @discardableResult
+    static func grantAccess(for targetPath: String) throws -> String {
+        try ensureConnected()
+
+        let privTarget = normalizedPrivate(targetPath)
+        let chain: [String] = [
+            "/private/var/mobile/Library",
+            "/private/var/mobile/Library/Caches",
+            privTarget
+        ]
+
+        var bestResolved = privTarget
+        var lastDetail = ""
+
+        for stepPath in chain {
+            var granted = false
+            let altPath = stepPath.replacingOccurrences(of: "/private/var/", with: "/var/")
+            for variant in [stepPath, altPath] {
+                let res = trySingleGrant(for: variant)
+                if res.ok {
+                    granted = true
+                    bestResolved = res.resolved
+                    break
+                } else {
+                    lastDetail = res.detail
+                }
+            }
+            if !granted && stepPath == privTarget {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: privTarget) {
+                    return privTarget
+                }
+                throw NSError(
+                    domain: "Hotd0g",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Cấp quyền qua hotd0g thất bại (\(privTarget)): \(lastDetail)"]
+                )
+            }
+        }
+
+        return bestResolved
+    }
+
+    static func readData(at path: String) -> Data? {
+        let res = asDict(hd_read(path, 0, 0))
+        if res["ok"] as? Bool == true {
+            if let data = res["data"] as? Data { return data }
+            if let str = res["content"] as? String, let data = str.data(using: .utf8) { return data }
+        }
+        return try? Data(contentsOf: URL(fileURLWithPath: path))
+    }
+
+    static func writeData(_ data: Data, to path: String) throws {
+        let fm = FileManager.default
+        let parent = (path as NSString).deletingLastPathComponent
+        if !fm.fileExists(atPath: parent) {
+            try? fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        }
+        if fm.fileExists(atPath: path) {
+            try? fm.removeItem(atPath: path)
+        }
+        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+}
 
 @MainActor
-final class DisableCallRecordingSoundViewModel: ObservableObject {
+class DisableCallRecordingSoundViewModel: ObservableObject {
+    @Published var isProcessing = false
+    @Published var isMuted = false
+    @Published var backupFileExists = false
+    @Published var showAlert = false
+    @Published var alertTitle = ""
+    @Published var alertMessage = ""
 
-    // MARK: - Published state
-    @Published private(set) var isProcessing: Bool = false
+    private let backupDir: URL
+    private let backupFileURL: URL
+    private let targetDir = "/private/var/mobile/Library/Caches/com.apple.coreaudio.avfaudio"
+    private let targetFileName = "recording_tone.caf"
+    private let targetFilePath = "/private/var/mobile/Library/Caches/com.apple.coreaudio.avfaudio/recording_tone.caf"
+    private let emptyCAFData = Data([
+        0x63, 0x61, 0x66, 0x66, 0x00, 0x01, 0x00, 0x00,
+        0x64, 0x65, 0x73, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20,
+        0x40, 0x57, 0x77, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x6c, 0x70, 0x63, 0x6d, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10,
+        0x64, 0x61, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00
+    ])
 
-    /// Toggle "tweak đang bật". CHỈ false khi:
-    ///   - Chưa Apply lần nào (không có backup)
-    ///   - User xoá backup / mất backup
-    /// KHÔNG bị tắt sau Restore -> vẫn cho phép Apply lại.
-    @Published private(set) var isTweakActive: Bool = false
-
-    @Published private(set) var isChecking: Bool = false
-
-    /// Trạng thái THỰC TẾ của 3 file tone trên máy
-    @Published private(set) var isToneSilenced: Bool = false
-
-    // Trả KEY để View tự dịch qua L()
-    @Published private(set) var toneStatusKey: String = "unknown"
-    @Published private(set) var backupStatusKey: String = "checking"
-    @Published private(set) var isBackupReady: Bool = false
-
-    // MARK: - Hằng số
-    private let targetDirectory = "/var/mobile/Library/CallServices/Greetings/default"
-    private let githubBaseURL = "https://raw.githubusercontent.com/nguyenls3005-cell/EnsWilde/main/Resources/"
-
-    var backupDirectory: URL {
-        URL.documentsDirectory.appendingPathComponent("AirBeepBackups", isDirectory: true)
-    }
-
-    private struct ToneFile {
-        let originalName: String
-        let silentName: String
-    }
-
-    private let toneFiles: [ToneFile] = [
-        ToneFile(originalName: "StartDisclosureWithTone.m4a", silentName: "AirBeepStartSilence.m4a"),
-        ToneFile(originalName: "StartDisclosure.caf",         silentName: "AirBeepStartSilence.caf"),
-        ToneFile(originalName: "StopDisclosure.caf",          silentName: "AirBeepStopSilence.caf")
-    ]
-
-    // MARK: - Init
     init() {
-        refreshBackupState()
-        if isBackupReady {
-            isTweakActive = true
-            isToneSilenced = true
-            toneStatusKey = "silenced_tweak_active"
+        let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        self.backupDir = docsURL.appendingPathComponent("AirBeepBackups", isDirectory: true)
+        self.backupFileURL = backupDir.appendingPathComponent("recording_tone.caf.backup")
+
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: backupDir.path) {
+            try? fm.createDirectory(atPath: backupDir.path, withIntermediateDirectories: true)
+        }
+        checkStatus()
+    }
+
+    func checkStatus() {
+        let fm = FileManager.default
+        backupFileExists = fm.fileExists(atPath: backupFileURL.path)
+
+        if let data = CallRecHotd0gBridge.readData(at: targetFilePath) {
+            isMuted = data.count <= 128
         } else {
-            isTweakActive = false
-            isToneSilenced = false
-            toneStatusKey = "original"
+            isMuted = false
         }
     }
 
-    // MARK: - Backup state
-    private func refreshBackupState() {
-        let fm = FileManager.default
-        let backupCount: Int
-        if fm.fileExists(atPath: backupDirectory.path) {
-            backupCount = (try? fm.contentsOfDirectory(atPath: backupDirectory.path).count) ?? 0
-        } else {
-            backupCount = 0
-        }
-
-        let ready = backupCount >= toneFiles.count
-        backupStatusKey = ready ? "backup_ready" : "no_backup_found"
-        isBackupReady = ready
-
-        if !ready {
-            isTweakActive = false
-        }
-    }
-
-    func checkStatus()       { refreshBackupState() }
-    func checkBackupStatus() { refreshBackupState() }
-
-    // MARK: - Tone status — DETECT thực tế qua hotd0g
-    func checkToneStatus() async {
-        isChecking = true
-        defer { isChecking = false }
-
-        refreshBackupState()
-
-        if let detected = await detectToneSilenceState() {
-            isToneSilenced = detected
-            if isBackupReady {
-                isTweakActive = true
-            }
-        }
-
-        toneStatusKey = isToneSilenced ? "silenced_tweak_active" : "original"
-    }
-
-    // MARK: - Detect state bằng cách đọc file thực tế qua hotd0g
-    private func detectToneSilenceState() async -> Bool? {
-        let fm = FileManager.default
-        var silencedCount = 0
-        var originalCount = 0
-
-        for tone in toneFiles {
-            let backupURL = backupDirectory.appendingPathComponent(tone.originalName)
-            guard fm.fileExists(atPath: backupURL.path),
-                  let backupData = try? Data(contentsOf: backupURL) else {
-                continue
-            }
-
-            let remotePath = "\(targetDirectory)/\(tone.originalName)"
-            guard let currentData = await readRemoteFileViaHotd0g(remotePath: remotePath) else {
-                continue
-            }
-
-            if currentData == backupData {
-                originalCount += 1
-            } else {
-                silencedCount += 1
-            }
-        }
-
-        if silencedCount > 0 && originalCount == 0 { return true }
-        if originalCount > 0 && silencedCount == 0 { return false }
-        return nil
-    }
-
-    private func readRemoteFileViaHotd0g(remotePath: String) async -> Data? {
-        await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .utility).async {
-                let data = Self.readPathWithHotd0g(remotePath)
-                cont.resume(returning: data)
-            }
-        }
-    }
-
-    // MARK: - Import backup thủ công
-    func importBackupFile(url: URL, fileName: String) throws {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: backupDirectory.path) {
-            try fm.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
-        }
-        let destURL = backupDirectory.appendingPathComponent(fileName)
-        if fm.fileExists(atPath: destURL.path) {
-            try fm.removeItem(at: destURL)
-        }
-        try fm.copyItem(at: url, to: destURL)
-        refreshBackupState()
-    }
-
-    // MARK: - Apply / Restore qua hotd0g
-    func apply(store: ToolStore,
-               isRestore: Bool = false,
-               onLogUpdate: @escaping (String) -> Void) async throws {
+    func toggleMuteSound() async {
+        guard !isProcessing else { return }
         isProcessing = true
         defer { isProcessing = false }
 
-        onLogUpdate("Đang kết nối hotd0g...")
-        Self.ensureHotd0gConnected(onLog: onLogUpdate)
+        do {
+            try CallRecHotd0gBridge.ensureConnected()
+            let resolvedDir = try CallRecHotd0gBridge.grantAccess(for: targetDir)
+            let resolvedFile = (resolvedDir as NSString).appendingPathComponent(targetFileName)
 
-        let stagingDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Hotd0gTones_\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: stagingDir) }
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: backupDir.path) {
+                try fm.createDirectory(atPath: backupDir.path, withIntermediateDirectories: true)
+            }
 
-        if isRestore {
-            try await stageRestore(into: stagingDir, onLogUpdate: onLogUpdate)
-        } else {
-            try await autoBackupIfNeeded(onLogUpdate: onLogUpdate)
-            try await stageSilentFiles(into: stagingDir, onLogUpdate: onLogUpdate)
-        }
+            if !fm.fileExists(atPath: backupFileURL.path),
+               let currentData = CallRecHotd0gBridge.readData(at: resolvedFile),
+               currentData.count > 128 {
+                try currentData.write(to: backupFileURL, options: .atomic)
+                backupFileExists = true
+            }
 
-        onLogUpdate("Đang ghi đè âm thanh qua hotd0g...")
-        try await writeDirectoryViaHotd0g(sourceDir: stagingDir.path,
-                                           onLogUpdate: onLogUpdate)
+            try CallRecHotd0gBridge.writeData(emptyCAFData, to: resolvedFile)
 
-        if isRestore {
-            isToneSilenced = false
-            toneStatusKey  = "original"
-            isTweakActive  = true
-        } else {
-            isToneSilenced = true
-            toneStatusKey  = "silenced_tweak_active"
-            isTweakActive  = true
-        }
-
-        onLogUpdate("✅ Đã \(isRestore ? "khôi phục" : "tắt tiếng") âm thanh qua hotd0g.")
-        refreshBackupState()
-
-        if let detected = await detectToneSilenceState() {
-            isToneSilenced = detected
-            toneStatusKey = detected ? "silenced_tweak_active" : "original"
-        }
-        if isBackupReady {
-            isTweakActive = true
+            isMuted = true
+            alertTitle = "Thành công"
+            alertMessage = "Đã tắt tiếng thông báo ghi âm cuộc gọi qua hotd0g. Vui lòng khởi động lại (Reboot) để áp dụng."
+            showAlert = true
+        } catch {
+            alertTitle = "Lỗi"
+            alertMessage = "Không thể tắt tiếng thông báo ghi âm: \(error.localizedDescription)"
+            showAlert = true
         }
     }
 
-    private func stageRestore(into stagingDir: URL,
-                              onLogUpdate: @escaping (String) -> Void) async throws {
-        onLogUpdate("Đang lấy file gốc từ bộ nhớ Backup của App...")
-        refreshBackupState()
-        guard isBackupReady else {
-            throw Self.makeError(code: -2,
-                msg: "Chưa có Backup. Hãy Apply lần đầu để App tự động sao lưu.")
-        }
+    func restoreOriginalSound() async {
+        guard !isProcessing else { return }
+        isProcessing = true
+        defer { isProcessing = false }
 
-        let fm = FileManager.default
-        for tone in toneFiles {
-            let src  = backupDirectory.appendingPathComponent(tone.originalName)
-            let dest = stagingDir.appendingPathComponent(tone.originalName)
-            guard fm.fileExists(atPath: src.path) else { continue }
-            try fm.copyItem(at: src, to: dest)
-        }
-    }
+        do {
+            try CallRecHotd0gBridge.ensureConnected()
+            let resolvedDir = try CallRecHotd0gBridge.grantAccess(for: targetDir)
+            let resolvedFile = (resolvedDir as NSString).appendingPathComponent(targetFileName)
 
-    private func stageSilentFiles(into stagingDir: URL,
-                                  onLogUpdate: @escaping (String) -> Void) async throws {
-        onLogUpdate("Đang tải file âm thanh im lặng từ GitHub...")
-        for tone in toneFiles {
-            guard let url = URL(string: githubBaseURL + tone.silentName) else {
-                throw Self.makeError(code: -2, msg: "URL không hợp lệ cho \(tone.silentName)")
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: backupFileURL.path) else {
+                alertTitle = "Không tìm thấy bản sao lưu"
+                alertMessage = "Không có tệp sao lưu âm thanh gốc trong AirBeepBackups."
+                showAlert = true
+                return
             }
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                throw Self.makeError(code: -2, msg: "Không thể tải \(tone.silentName) từ GitHub.")
-            }
-            try data.write(to: stagingDir.appendingPathComponent(tone.originalName))
+
+            let backupData = try Data(contentsOf: backupFileURL)
+            try CallRecHotd0gBridge.writeData(backupData, to: resolvedFile)
+
+            isMuted = false
+            alertTitle = "Đã khôi phục"
+            alertMessage = "Đã khôi phục âm thanh thông báo ghi âm cuộc gọi gốc qua hotd0g. Vui lòng khởi động lại (Reboot) để áp dụng."
+            showAlert = true
+        } catch {
+            alertTitle = "Lỗi"
+            alertMessage = "Không thể khôi phục âm thanh gốc: \(error.localizedDescription)"
+            showAlert = true
         }
-    }
-
-    private func autoBackupIfNeeded(onLogUpdate: @escaping (String) -> Void) async throws {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: backupDirectory.path) {
-            try fm.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
-        }
-
-        for tone in toneFiles {
-            let backupURL = backupDirectory.appendingPathComponent(tone.originalName)
-            if fm.fileExists(atPath: backupURL.path) { continue }
-
-            let remotePath = "\(targetDirectory)/\(tone.originalName)"
-            onLogUpdate("[Backup] Đang trích xuất \(tone.originalName) qua hotd0g...")
-
-            if let data = await readRemoteFileViaHotd0g(remotePath: remotePath), !data.isEmpty {
-                try data.write(to: backupURL)
-                onLogUpdate("[Backup] ✅ Đã sao lưu \(tone.originalName) (\(data.count) bytes)")
-            } else {
-                onLogUpdate("⚠️ Không thể đọc \(tone.originalName) để backup")
-            }
-        }
-    }
-
-    private func writeDirectoryViaHotd0g(sourceDir: String,
-                                         onLogUpdate: @escaping (String) -> Void) async throws {
-        let targetDir = self.targetDirectory
-
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                Self.ensureHotd0gConnected(onLog: onLogUpdate)
-                _ = Self.grantPathWithHotd0g(targetDir)
-
-                let fm = FileManager.default
-                guard let items = try? fm.contentsOfDirectory(atPath: sourceDir) else {
-                    cont.resume(throwing: Self.makeError(code: -4, msg: "Không đọc được thư mục staging: \(sourceDir)"))
-                    return
-                }
-
-                for name in items {
-                    let srcFile = (sourceDir as NSString).appendingPathComponent(name)
-                    let dstFile = (targetDir as NSString).appendingPathComponent(name)
-                    guard let payload = try? Data(contentsOf: URL(fileURLWithPath: srcFile)) else {
-                        cont.resume(throwing: Self.makeError(code: -5, msg: "Không đọc được file nguồn: \(srcFile)"))
-                        return
-                    }
-
-                    _ = Self.grantPathWithHotd0g(dstFile)
-                    if !Self.writeBytesWithHotd0g(payload, to: dstFile) {
-                        cont.resume(throwing: Self.makeError(code: -6, msg: "hotd0g ghi thất bại: \(dstFile)"))
-                        return
-                    }
-                    onLogUpdate("[hotd0g] Đã ghi \(name) -> \(dstFile)")
-                }
-
-                cont.resume()
-            }
-        }
-    }
-
-    // MARK: - hotd0g Helpers (khớp chính xác Hotd0gShim.h)
-    nonisolated static func ensureHotd0gConnected(onLog: ((String) -> Void)? = nil) {
-        let info = hd_connect()
-        let ok = (info?["ok"] as? Bool) ?? false
-        if ok {
-            onLog?("[hotd0g] Đã kết nối thành công.")
-        } else {
-            let err = (info?["error"] as? String) ?? "unknown"
-            onLog?("[hotd0g] hd_connect: \(err)")
-        }
-    }
-
-    private nonisolated static func dictOK(_ dict: [AnyHashable: Any]?) -> Bool {
-        (dict?["ok"] as? Bool) ?? false
-    }
-
-    nonisolated static func grantPathWithHotd0g(_ path: String) -> Bool {
-        let std = (path as NSString).standardizingPath
-        guard !std.isEmpty else { return false }
-
-        let isMediaOrContainer =
-            std.hasPrefix("/var/mobile/Media/") ||
-            std.hasPrefix("/private/var/mobile/Media/") ||
-            std.hasPrefix("/var/mobile/Containers/") ||
-            std.hasPrefix("/private/var/mobile/Containers/")
-
-        var anyGranted = false
-        let parts = std.components(separatedBy: "/").filter { !$0.isEmpty }
-        if parts.count > 1 {
-            var cur = ""
-            for i in 0..<(parts.count - 1) {
-                cur += "/" + parts[i]
-                if isMediaOrContainer {
-                    if dictOK(hd_photos_grant(cur)) { anyGranted = true }
-                } else {
-                    if dictOK(hd_fid_grant(cur)) { anyGranted = true }
-                }
-            }
-        }
-
-        let finalGranted: Bool
-        if isMediaOrContainer {
-            finalGranted = dictOK(hd_photos_grant(std))
-        } else {
-            if dictOK(hd_fid_grant(std)) {
-                finalGranted = true
-            } else {
-                finalGranted = dictOK(hd_grant(std))
-            }
-        }
-
-        return anyGranted || finalGranted
-    }
-
-    nonisolated static func readPathWithHotd0g(_ path: String) -> Data? {
-        _ = grantPathWithHotd0g(path)
-
-        let chunkSize: UInt64 = 65536
-        var offset: UInt64 = 0
-        var collected = Data()
-        var readSucceeded = false
-
-        while true {
-            guard let res = hd_read(path, offset, chunkSize) else {
-                break
-            }
-            let ok = (res["ok"] as? Bool) ?? false
-            guard ok else {
-                break
-            }
-            readSucceeded = true
-            if let chunk = res["data"] as? Data, !chunk.isEmpty {
-                collected.append(chunk)
-                offset += UInt64(chunk.count)
-                if UInt64(chunk.count) < chunkSize {
-                    break
-                }
-            } else {
-                break
-            }
-        }
-
-        if readSucceeded {
-            return collected
-        }
-
-        return try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
-    }
-
-    nonisolated static func writeBytesWithHotd0g(_ data: Data, to path: String) -> Bool {
-        _ = grantPathWithHotd0g(path)
-        let url = URL(fileURLWithPath: path)
-        let dirURL = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-
-        if ((try? data.write(to: url, options: .atomic)) != nil) {
-            return true
-        }
-
-        let fd = Darwin.open(path, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-
-        var written = 0
-        while written < data.count {
-            let n = data.withUnsafeBytes { ptr -> Int in
-                guard let base = ptr.baseAddress else { return -1 }
-                return Darwin.write(fd, base.advanced(by: written), data.count - written)
-            }
-            if n > 0 {
-                written += n
-            } else {
-                return false
-            }
-        }
-        return written == data.count
-    }
-
-    private nonisolated static func makeError(code: Int, msg: String) -> NSError {
-        NSError(domain: "hotd0g", code: code, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 }
