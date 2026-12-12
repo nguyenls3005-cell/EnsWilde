@@ -101,3 +101,15 @@ NSDictionary<NSString *, id> * _Nullable MGCopyMobileGestaltImage(void) {
     return cachedImage;
 #endif
 }
+
+NSDictionary<NSString *, id> * _Nullable MGCopyLoadedMobileGestaltImage(void) {
+#if TARGET_OS_SIMULATOR
+    return nil;
+#else
+    NSDictionary<NSString *, id> *img = MGCopyMobileGestaltImage();
+    if (!img) {
+        return nil;
+    }
+    return [NSDictionary dictionaryWithDictionary:img];
+#endif
+}
