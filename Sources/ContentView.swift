@@ -131,7 +131,7 @@ struct ContentView: View {
         else if route == "ManualCacheEditor" { ManualCacheExtraEditorView(store: GestaltStore.shared) }
         else if route == "ConfigTweaks" { ConfigView(toolStore: toolStore) }
         else if route == "PasscodeTheme" { PasscodeThemeView(themeStore: themeStore) }
-        else if route == "ThemesUI" { ThemesUIView() }
+        else if route == "ThemesUI" { ThemesUIView(toolStore: toolStore) }
         else if route == "AppleWallet" { AppleWalletView(walletStore: walletStore) }
         else if route == "DisableCallRecordingSound" { DisableCallRecordingSoundView() }
         else if route == "zPatchCustom" {
