@@ -175,13 +175,17 @@ class DisableCallRecordingSoundViewModel: ObservableObject {
 
         let fm = FileManager.default
         if !fm.fileExists(atPath: backupDir.path) {
-            try? fm.createDirectory(at: backupDir.path, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
         }
         checkStatus()
     }
 
-    func ensureHotd0gConnected() throws {
+    static func ensureHotd0gConnected() throws {
         try CallRecHotd0gBridge.ensureConnected()
+    }
+
+    func ensureHotd0gConnected() throws {
+        try Self.ensureHotd0gConnected()
     }
 
     func apply() async {
@@ -211,7 +215,7 @@ class DisableCallRecordingSoundViewModel: ObservableObject {
 
             let fm = FileManager.default
             if !fm.fileExists(atPath: backupDir.path) {
-                try fm.createDirectory(at: backupDir.path, withIntermediateDirectories: true)
+                try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
             }
 
             if !fm.fileExists(atPath: backupFileURL.path),
