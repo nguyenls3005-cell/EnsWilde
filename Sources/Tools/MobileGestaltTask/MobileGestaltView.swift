@@ -334,14 +334,12 @@ struct MobileGestaltView: View {
         GLOBAL_LOG.beginNewSession(header: "=== Lưu MobileGestalt ===")
         GLOBAL_LOG.step("Đang lưu MobileGestalt...")
 
-        Task {
+        let ce = store.cacheExtra
+        let targetProductType = productType
+        let chosenRegionCode = selectedRegionCode
+
+        Task { @MainActor in
             do {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-
-                let ce = store.cacheExtra
-                let targetProductType = productType
-                let chosenRegionCode = selectedRegionCode
-
                 let spoofMap: [String: (hw: String, cpu: String, reg: String)] = [
                     "iPhone16,1": ("D83AP", "t8130", "A2848"),
                     "iPhone16,2": ("D84AP", "t8130", "A2849"),
@@ -418,23 +416,19 @@ struct MobileGestaltView: View {
 
                 store.loadFromPlist(url: modMGURL)
 
-                await MainActor.run {
-                    self.mobileGestalt = store.mgCurrentDict
-                    hydrateFromDict()
-                    showApplyTab = true
-                    taskRunning = false
-                    GLOBAL_LOG.success("Lưu MobileGestalt thành công.")
-                    lastError = L("mg_save_success_message")
-                    showErrorAlert = true
-                }
+                self.mobileGestalt = store.mgCurrentDict
+                hydrateFromDict()
+                showApplyTab = true
+                taskRunning = false
+                GLOBAL_LOG.success("Lưu MobileGestalt thành công.")
+                lastError = L("mg_save_success_message")
+                showErrorAlert = true
             } catch {
-                await MainActor.run {
-                    taskRunning = false
-                    GLOBAL_LOG.error("Chạy không thành công")
-                    GLOBAL_LOG.error("Chi tiết lỗi: \(error.localizedDescription)")
-                    lastError = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
-                    showErrorAlert = true
-                }
+                taskRunning = false
+                GLOBAL_LOG.error("Chạy không thành công")
+                GLOBAL_LOG.error("Chi tiết lỗi: \(error.localizedDescription)")
+                lastError = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
+                showErrorAlert = true
             }
         }
     }
@@ -445,10 +439,8 @@ struct MobileGestaltView: View {
         GLOBAL_LOG.beginNewSession(header: "=== Khôi phục MobileGestalt ===")
         GLOBAL_LOG.step("Đang khôi phục MobileGestalt gốc...")
 
-        Task {
+        Task { @MainActor in
             do {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-
                 try await MobileGestaltApplyTask.restoreGestalt { log in
                     print(log)
                 }
@@ -456,24 +448,20 @@ struct MobileGestaltView: View {
                 try? FileManager.default.removeItem(at: modMGURL)
                 try? FileManager.default.removeItem(at: origMGURL)
 
-                await MainActor.run {
-                    store.mgCurrentDict = NSMutableDictionary()
-                    self.mobileGestalt = store.mgCurrentDict
-                    hydrateFromDict()
-                    showApplyTab = true
-                    taskRunning = false
-                    GLOBAL_LOG.success("Đã khôi phục MobileGestalt thành công.")
-                    lastError = L("mg_revert_success_message")
-                    showErrorAlert = true
-                }
+                store.mgCurrentDict = NSMutableDictionary()
+                self.mobileGestalt = store.mgCurrentDict
+                hydrateFromDict()
+                showApplyTab = true
+                taskRunning = false
+                GLOBAL_LOG.success("Đã khôi phục MobileGestalt thành công.")
+                lastError = L("mg_revert_success_message")
+                showErrorAlert = true
             } catch {
-                await MainActor.run {
-                    taskRunning = false
-                    GLOBAL_LOG.error("Chạy không thành công")
-                    GLOBAL_LOG.error("Chi tiết lỗi: \(error.localizedDescription)")
-                    lastError = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
-                    showErrorAlert = true
-                }
+                taskRunning = false
+                GLOBAL_LOG.error("Chạy không thành công")
+                GLOBAL_LOG.error("Chi tiết lỗi: \(error.localizedDescription)")
+                lastError = "Chạy không thành công do: \(error.localizedDescription). Hãy qua Cài đặt -> Chạy thử nghiệm / Bad Query và sao chép log rồi gửi lên nhóm Telegram."
+                showErrorAlert = true
             }
         }
     }
