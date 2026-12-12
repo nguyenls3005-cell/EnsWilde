@@ -283,7 +283,11 @@ class ToolRunner: ObservableObject {
 
             if walletStore.appleWalletEnabled {
                 onLogUpdate(">> Applying Apple Wallet...")
-                try await AppleWalletTask.run(store: store, walletStore: walletStore, onLogUpdate: onLogUpdate)
+                try await AppleWalletTask.run(
+                    cards: walletStore.cards,
+                    appleWalletEnabled: walletStore.appleWalletEnabled,
+                    log: onLogUpdate
+                )
                 onLogUpdate(">> Wallet Done.")
                 await paceStep()
             }
@@ -298,7 +302,7 @@ class ToolRunner: ObservableObject {
             if store.disableCallRecordingSoundEnabled {
                 onLogUpdate(">> Applying Disable Call Recording Sound...")
                 let vm = DisableCallRecordingSoundViewModel()
-                try await vm.apply(store: store, onLogUpdate: onLogUpdate)
+                await vm.apply()
                 onLogUpdate(">> Disable Call Recording Sound Done.")
                 await paceStep()
             }
