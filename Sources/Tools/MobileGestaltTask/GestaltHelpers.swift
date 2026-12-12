@@ -284,15 +284,6 @@ func mgSyncSystemVaultBackup(_ data: Data, hexDigest: String) {
     }
 }
 
-func mgSaveOriginalBackupWithDigest(_ data: Data) throws {
-    let hex = mgComputeSHA256Hex(data)
-    try data.write(to: MGURL.savedGestaltURL, options: .atomic)
-    mgExcludeFromCloudBackup(MGURL.savedGestaltURL)
-    try Data(hex.utf8).write(to: MGURL.savedGestaltSHA256URL, options: .atomic)
-    mgExcludeFromCloudBackup(MGURL.savedGestaltSHA256URL)
-    mgSyncSystemVaultBackup(data, hexDigest: hex)
-}
-
 func mgVerifyBackupFileIntegrity(plistURL: URL, sha256URL: URL, requireDigestFile: Bool = false) -> (Bool, String) {
     guard let data = try? Data(contentsOf: plistURL), !data.isEmpty else {
         return (false, L("找不到或无法读取备份文件 \(plistURL.lastPathComponent)！"))
@@ -321,14 +312,6 @@ func mgVerifyOriginalBackupIntegrity() -> (Bool, String) {
     return mgVerifyBackupFileIntegrity(plistURL: MGURL.savedGestaltURL, sha256URL: MGURL.savedGestaltSHA256URL)
 }
 
-func mgHasSyncedSystemVault() -> Bool {
-    return mgVerifyBackupFileIntegrity(
-        plistURL: MGURL.systemVaultGestaltURL,
-        sha256URL: MGURL.systemVaultSHA256URL,
-        requireDigestFile: true
-    ).0
-}
-
 func mgDetectSuspectedThirdPartyModification(in dict: NSDictionary) -> String? {
     let extra = dict["CacheExtra"] as? NSDictionary ?? [:]
     let kernelMachine = machineName()
@@ -349,79 +332,6 @@ func mgDetectSuspectedThirdPartyModification(in dict: NSDictionary) -> String? {
         return L("检测到销售地区已处于美版 (LL)，但底层仍带有国行硬件独有的 WAPI 标记（说明安装本应用前设备已改过地区）")
     }
     return nil
-}
-
-/// Ensures `OriginalGestalt.plist` exists cleanly:
-/// - Recovers true factory backup from SystemGroup vault across sideload app uninstall/reinstall;
-/// - Mirrors valid local backup into SystemGroup vault if missing;
-/// - Warns if first-ever install encounters an already-modified system plist.
-func mgEnsureOriginalBackupWithVault(liveData: Data) throws -> (recoveredFromVault: Bool, suspectedDirtyWarning: String?) {
-    let liveDict = (try? PropertyListSerialization.propertyList(from: liveData, options: [], format: nil) as? NSDictionary) ?? [:]
-    let liveBuild = liveDict["CacheVersion"] as? String ?? ""
-    let liveUUID = liveDict["CacheUUID"] as? String ?? ""
-    let kernelHW = machineName()
-
-    let fm = FileManager.default
-    if fm.fileExists(atPath: MGURL.savedGestaltURL.path) {
-        if !fm.fileExists(atPath: MGURL.savedGestaltSHA256URL.path),
-           let existingOgData = try? Data(contentsOf: MGURL.savedGestaltURL),
-           mgValidatePlistData(existingOgData).0 {
-            let hex = mgComputeSHA256Hex(existingOgData)
-            try? Data(hex.utf8).write(to: MGURL.savedGestaltSHA256URL, options: .atomic)
-            mgExcludeFromCloudBackup(MGURL.savedGestaltSHA256URL)
-        }
-        mgExcludeFromCloudBackup(MGURL.savedGestaltURL)
-
-        // Sync to SystemGroup vault if vault is missing or outdated while local backup matches live OS build
-        if mgVerifyOriginalBackupIntegrity().0,
-           let localData = try? Data(contentsOf: MGURL.savedGestaltURL),
-           let localDict = NSDictionary(contentsOf: MGURL.savedGestaltURL) {
-            let localBuild = localDict["CacheVersion"] as? String ?? ""
-            let vaultValid = mgHasSyncedSystemVault()
-            let vaultBuild = (NSDictionary(contentsOf: MGURL.systemVaultGestaltURL)?["CacheVersion"] as? String) ?? ""
-            if !vaultValid || (!localBuild.isEmpty && localBuild == liveBuild && vaultBuild != liveBuild) {
-                mgSyncSystemVaultBackup(localData, hexDigest: mgComputeSHA256Hex(localData))
-            }
-        }
-        return (false, nil)
-    }
-
-    // Documents/OriginalGestalt.plist is missing (first install OR sideload uninstall+reinstall):
-    // Try recovering from SystemGroup vault first!
-    let vaultDir = MGURL.systemVaultGestaltURL.deletingLastPathComponent()
-    if !fm.isReadableFile(atPath: vaultDir.path) {
-        _ = wq.grantAccess(path: vaultDir.path)
-    }
-    if mgHasSyncedSystemVault(),
-       let vaultData = try? Data(contentsOf: MGURL.systemVaultGestaltURL),
-       let vaultDict = try? PropertyListSerialization.propertyList(from: vaultData, options: [], format: nil) as? NSDictionary {
-        let vaultBuild = vaultDict["CacheVersion"] as? String ?? ""
-        let vaultUUID = vaultDict["CacheUUID"] as? String ?? ""
-        let vaultExtra = vaultDict["CacheExtra"] as? NSDictionary
-        let vaultProd = vaultExtra?[mgProductTypeKey] as? String ?? ""
-        let vaultLen = (vaultDict["CacheData"] as? Data)?.count ?? 0
-        let liveLen = (liveDict["CacheData"] as? Data)?.count ?? 0
-
-        let hwMatches = vaultProd.isEmpty || kernelHW.isEmpty || vaultProd == kernelHW
-        let buildMatches = !vaultBuild.isEmpty && vaultBuild == liveBuild
-        let uuidMatches = !vaultUUID.isEmpty && vaultUUID.caseInsensitiveCompare(liveUUID) == .orderedSame
-        let lenMatches = vaultLen > 0 && vaultLen == liveLen
-
-        if hwMatches && buildMatches && uuidMatches && lenMatches {
-            let hex = mgComputeSHA256Hex(vaultData)
-            try vaultData.write(to: MGURL.savedGestaltURL, options: .atomic)
-            mgExcludeFromCloudBackup(MGURL.savedGestaltURL)
-            try Data(hex.utf8).write(to: MGURL.savedGestaltSHA256URL, options: .atomic)
-            mgExcludeFromCloudBackup(MGURL.savedGestaltSHA256URL)
-            print(L("[*] (mg-vault) 检测到应用重装，已从系统安全金库无损找回原厂备份 (\(vaultBuild))！"))
-            return (true, nil)
-        }
-    }
-
-    // True first-ever backup on this OS build: inspect whether system plist was already modified by another tool
-    let dirtyReason = mgDetectSuspectedThirdPartyModification(in: liveDict)
-    try mgSaveOriginalBackupWithDigest(liveData)
-    return (false, dirtyReason)
 }
 
 func mgImportExternalOriginalBackup(from externalURL: URL) -> Result<String, Error> {
@@ -472,10 +382,12 @@ func mgImportExternalOriginalBackup(from externalURL: URL) -> Result<String, Err
             mgExcludeFromCloudBackup(archiveURL)
         }
 
-        try mgSaveOriginalBackupWithDigest(data)
+        _ = try mgSaveOriginalBackupWithDigest(data)
+        let hex = mgComputeSHA256Hex(data)
+        mgSyncSystemVaultBackup(data, hexDigest: hex)
         MGCacheDataCoordinator.shared.clearRecordedBaselines()
         let buildStr = (importedDict["CacheVersion"] as? String) ?? L("当前版本")
-        let shaPrefix = String(mgComputeSHA256Hex(data).prefix(12))
+        let shaPrefix = String(hex.prefix(12))
         return .success(L("已成功校验并导入原厂备份（版本：\(buildStr)，机型：\(impProd)，SHA-256：\(shaPrefix)...），同时已同步锁定至系统安全金库。"))
     } catch {
         return .failure(error)
@@ -540,7 +452,6 @@ func mgExecuteFactoryRestore(alsoResetConfigAndKeypad: Bool) -> MGFactoryRestore
         }
     }
 
-    // If local Documents backup is missing, try recovering from SystemGroup vault first
     if !fm.fileExists(atPath: MGURL.savedGestaltURL.path),
        mgHasSyncedSystemVault(),
        let vaultData = try? Data(contentsOf: MGURL.systemVaultGestaltURL) {
@@ -677,10 +588,6 @@ func mgWriteDetailed(_ data: Data, allowVerifiedFactoryRestore: Bool = false) ->
         return (false, msg)
     }
 
-    // Strict pre-write CacheData verification:
-    // - Normal edits enforce allowedOffsets transition check against liveDiskDict;
-    // - SHA-256 verified factory backup restoration validates targetDict directly against loaded libMobileGestalt.dylib
-    //   so even previously corrupted eSIM / cellular / ISP bytes in liveDiskDict can be healed back to factory state!
     if let liveDiskDict = try? PropertyListSerialization.propertyList(from: originalBytes, options: [], format: nil) as? NSDictionary,
        let targetDict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? NSDictionary {
         if allowVerifiedFactoryRestore {
@@ -696,18 +603,15 @@ func mgWriteDetailed(_ data: Data, allowVerifiedFactoryRestore: Bool = false) ->
         }
     }
 
-    // Save pre-apply snapshot before touching system file (excluded from iCloud/Finder device migration)
     try? originalBytes.write(to: MGURL.preApplyGestaltURL, options: .atomic)
     mgExcludeFromCloudBackup(MGURL.preApplyGestaltURL)
 
-    // Unconditionally enforce safe in-place write (pwrite + tail truncate + F_FULLFSYNC) to preserve Inode & POSIX attributes
     let res = writeFileAtomically(data, to: MGURL.fsGestaltURL)
     if !res.0 {
         print("(mg) write failed: \(res.1)")
         return (false, L("写入系统文件失败：\(res.1)"))
     }
 
-    // Full readback & plist structural/type verification
     do {
         let readbackBytes = try Data(contentsOf: MGURL.fsGestaltURL)
         let readbackCheck = mgValidatePlistData(readbackBytes)
@@ -736,14 +640,6 @@ func mgWrite(_ data: Data) -> Bool {
     return mgWriteDetailed(data).0
 }
 
-func currentOriginalMachineName() -> String {
-    if let saved = UserDefaults.standard.string(forKey: "ogMachineName"), !saved.isEmpty {
-        return saved
-    }
-    return machineName()
-}
-
-/// Returns the true factory hardware ProductType (immune to in-memory or active ProductType spoofing)
 func originalHardwareProductType() -> String {
     if let ogDict = NSDictionary(contentsOf: MGURL.savedGestaltURL),
        let ogExtra = ogDict["CacheExtra"] as? NSDictionary,
@@ -769,7 +665,6 @@ private let resolvedMGCopyAnswer: MGCopyAnswerFn? = {
 func mgQueryLiveRaw(forKey key: String) -> CFTypeRef? {
     #if os(iOS) && !targetEnvironment(simulator)
     guard let fn = resolvedMGCopyAnswer, !key.isEmpty else { return nil }
-    // MGCopyAnswer follows CoreFoundation's +1 Copy rule; takeRetainedValue() transfers ownership to ARC without leaking
     return fn(key as CFString)?.takeRetainedValue()
     #else
     return nil
@@ -822,60 +717,50 @@ func mgQueryLiveFormatted(forKey key: String) -> String {
     return String(describing: val)
 }
 
-/// Maps Mainland China / International models & ProductTypes to US (LL/A) RegulatoryModelNumber (97JDvERpVwO+GHtthIh7hA)
 func usRegulatoryModelNumber(productType: String, originalRegModel: String = "") -> String? {
     let regModelMap: [String: String] = [
-        // iPhone 18 / Duo Series (China / HK / Intl -> US)
-        "A3718": "A3473", "A3717": "A3473", "A3716": "A3473", // iPhone 18 Pro Max -> US A3473
-        "A3715": "A3472", "A3714": "A3472", "A3713": "A3472", // iPhone 18 Pro -> US A3472
-        "A3721": "A3447", "A3720": "A3447", "A3719": "A3447", // iPhone Duo -> US A3447
-        // iPhone 17 / Air / 17e Series
-        "A3520": "A3258", "A3519": "A3258",                   // iPhone 17 -> US A3258
-        "A3523": "A3256", "A3522": "A3256",                   // iPhone 17 Pro -> US A3256
-        "A3526": "A3257", "A3525": "A3257",                   // iPhone 17 Pro Max -> US A3257
-        "A3518": "A3260", "A3517": "A3260",                   // iPhone Air -> US A3260
-        "A3635": "A3575", "A3634": "A3575",                   // iPhone 17e -> US A3575
-        // iPhone 16 / 16e Series
-        "A3288": "A3081", "A3287": "A3081",                   // iPhone 16 -> US A3081
-        "A3291": "A3082", "A3290": "A3082",                   // iPhone 16 Plus -> US A3082
-        "A3294": "A3083", "A3293": "A3083",                   // iPhone 16 Pro -> US A3083
-        "A3297": "A3084", "A3296": "A3084",                   // iPhone 16 Pro Max -> US A3084
-        "A3410": "A3212", "A3409": "A3212",                   // iPhone 16e -> US A3212
-        // iPhone 15 Series
-        "A3092": "A2846", "A3090": "A2846",                   // iPhone 15 -> US A2846
-        "A3096": "A2847", "A3094": "A2847",                   // iPhone 15 Plus -> US A2847
-        "A3104": "A2848", "A3102": "A2848",                   // iPhone 15 Pro -> US A2848
-        "A3108": "A2849", "A3106": "A2849"                    // iPhone 15 Pro Max -> US A2849
+        "A3718": "A3473", "A3717": "A3473", "A3716": "A3473",
+        "A3715": "A3472", "A3714": "A3472", "A3713": "A3472",
+        "A3721": "A3447", "A3720": "A3447", "A3719": "A3447",
+        "A3520": "A3258", "A3519": "A3258",
+        "A3523": "A3256", "A3522": "A3256",
+        "A3526": "A3257", "A3525": "A3257",
+        "A3518": "A3260", "A3517": "A3260",
+        "A3635": "A3575", "A3634": "A3575",
+        "A3288": "A3081", "A3287": "A3081",
+        "A3291": "A3082", "A3290": "A3082",
+        "A3294": "A3083", "A3293": "A3083",
+        "A3297": "A3084", "A3296": "A3084",
+        "A3410": "A3212", "A3409": "A3212",
+        "A3092": "A2846", "A3090": "A2846",
+        "A3096": "A2847", "A3094": "A2847",
+        "A3104": "A2848", "A3102": "A2848",
+        "A3108": "A2849", "A3106": "A2849"
     ]
-    
+
     if let mapped = regModelMap[originalRegModel] {
         return mapped
     }
-    
+
     let productTypeMap: [String: String] = [
-        // iPhone 14 Series
         "iPhone14,7": "A2649",
         "iPhone14,8": "A2632",
         "iPhone15,2": "A2650",
         "iPhone15,3": "A2651",
-        // iPhone 15 Series
         "iPhone15,4": "A2846",
         "iPhone15,5": "A2847",
         "iPhone16,1": "A2848",
         "iPhone16,2": "A2849",
-        // iPhone 16 Series
         "iPhone17,1": "A3083",
         "iPhone17,2": "A3084",
         "iPhone17,3": "A3081",
         "iPhone17,4": "A3082",
         "iPhone17,5": "A3212",
-        // iPhone 17 / Air / 17e Series
         "iPhone18,1": "A3256",
         "iPhone18,2": "A3257",
         "iPhone18,3": "A3258",
         "iPhone18,4": "A3260",
         "iPhone18,5": "A3575",
-        // iPhone 18 / Duo Series (including regional/China board ProductTypes)
         "iPhone19,1": "A3471",
         "iPhone19,2": "A3472",
         "iPhone19,3": "A3473",
@@ -884,7 +769,6 @@ func usRegulatoryModelNumber(productType: String, originalRegModel: String = "")
         "iPhone19,6": "A3472",
         "iPhone19,7": "A3473",
         "iPhone19,8": "A3447",
-        // Apple Intelligence iPads
         "iPad13,4": "A2377", "iPad13,5": "A2301", "iPad13,6": "A2301", "iPad13,7": "A2301",
         "iPad13,8": "A2378", "iPad13,9": "A2379", "iPad13,10": "A2379", "iPad13,11": "A2379",
         "iPad13,16": "A2588", "iPad13,17": "A2589",
@@ -898,32 +782,26 @@ func usRegulatoryModelNumber(productType: String, originalRegModel: String = "")
         "iPad16,3": "A2836", "iPad16,4": "A2837",
         "iPad16,5": "A2925", "iPad16,6": "A2926"
     ]
-    
+
     return productTypeMap[productType]
 }
 
-/// Maps Mainland China hardware ProductType back to factory Mainland China (CH/A) RegulatoryModelNumber
-/// when OriginalGestalt.plist was previously polluted with a US regulatory model by an external tool.
 func chinaRegulatoryModelNumber(productType: String) -> String? {
     let chinaMap: [String: String] = [
-        // iPhone 15 Series
         "iPhone15,4": "A3092",
         "iPhone15,5": "A3096",
         "iPhone16,1": "A3104",
         "iPhone16,2": "A3108",
-        // iPhone 16 / 16e Series
         "iPhone17,1": "A3294",
         "iPhone17,2": "A3297",
         "iPhone17,3": "A3288",
         "iPhone17,4": "A3291",
         "iPhone17,5": "A3410",
-        // iPhone 17 / Air / 17e Series
         "iPhone18,1": "A3523",
         "iPhone18,2": "A3526",
         "iPhone18,3": "A3520",
         "iPhone18,4": "A3518",
         "iPhone18,5": "A3635",
-        // iPhone 18 / Duo Series
         "iPhone19,2": "A3715", "iPhone19,6": "A3715",
         "iPhone19,3": "A3718", "iPhone19,7": "A3718",
         "iPhone19,4": "A3721", "iPhone19,8": "A3721"
@@ -931,8 +809,6 @@ func chinaRegulatoryModelNumber(productType: String) -> String? {
     return chinaMap[productType]
 }
 
-// device info getters
-// HD - hardware device
 func isDynamIslandHD() -> Bool {
     let m = currentOriginalMachineName()
     let hdDevices = ["iPhone15,2", "iPhone15,3", "iPhone15,4", "iPhone15,5", "iPhone16,1", "iPhone16,2", "iPhone17,3", "iPhone17,4", "iPhone17,1", "iPhone17,2", "iPhone17,5", "iPhone18,3", "iPhone18,1", "iPhone18,2", "iPhone18,4", "iPhone18,5"]
@@ -961,13 +837,6 @@ func isHomeButtonHD() -> Bool {
     let m = currentOriginalMachineName()
     let hdDevices: [String] = ["iPhone12,8", "iPhone14,6"]
     return hdDevices.contains(m)
-}
-
-// fun...
-func isAppleIntellHD() -> Bool {
-    let m = currentOriginalMachineName()
-    let hdDevices = ["iPhone16,1", "iPhone16,2", "iPhone17,3", "iPhone17,4", "iPhone17,1", "iPhone17,2", "iPhone17,5", "iPhone18,3", "iPhone18,1", "iPhone18,2", "iPhone18,4", "iPhone18,5", "iPad16,1", "iPad16,2", "iPad13,16", "iPad13,17", "iPad13,4", "iPad13,5", "iPad13,6", "iPad13,7", "iPad13,8", "iPad13,9", "iPad13,10", "iPad13,11", "iPad14,3", "iPad14,4", "iPad14,5", "iPad14,6", "iPad14,8", "iPad14,9", "iPad14,10", "iPad14,11", "iPad15,3", "iPad15,4", "iPad15,5", "iPad15,6", "iPad16,3", "iPad16,4", "iPad16,5", "iPad16,6", "iPad16,8", "iPad16,9", "iPad16,10", "iPad16,11", "iPad17,1", "iPad17,2", "iPad17,3", "iPad17,4"]
-    return hdDevices.contains(m) || m.hasPrefix("iPhone19,")
 }
 
 func isAudioIntellFirmwareSupported() -> Bool {
@@ -1005,9 +874,6 @@ func isNativePersonalTranslatorHD() -> Bool {
         guard let slotIdx = layout.slotIndex(forKey: MGKey.personalTranslator) else {
             return false
         }
-        // All native Apple Intelligence iPhones (iPhone 15 Pro through iPhone 18 Pro Max) have
-        // Personal Translator (slot #266) enabled in factory CacheData; never let a polluted
-        // backup or UserDefaults baseline downgrade it to false.
         if m.hasPrefix("iPhone") {
             return true
         }
@@ -1023,11 +889,6 @@ func isNativePersonalTranslatorHD() -> Bool {
 
 func isAdvAISlotNativeTrue(_ key: String, layout: MGCacheDataLayout, savedOrig: NSDictionary?) -> Bool {
     let m = currentOriginalMachineName()
-    // Ground-truth verified via MGInspector on live iPhone 18 Pro Max (iPhone19,7) & iPhone 15 Pro Max (iPhone16,2) running iOS 27:
-    // - rb2tKZxlj0Gm2tBmUQSLqQ (Audio Intelligence, slot #178) is natively FALSE (0x00) on iPhone/iPad,
-    //   and forcing it to 1 breaks Photos High-Quality Clean Up ("消除此照片时出错。请稍后再试。").
-    // - M1n2sAqf33NAOgZRGxQYBA (Personal Translator, slot #266) IS natively TRUE (0x01) on all native Apple Intelligence iPhones
-    //   in factory OriginalGestalt.plist; forcing it to 0 breaks GenerativeModels / Photos Cloud Tools & Camera Siri in 0ms.
     if key == MGKey.audioIntell && (m.hasPrefix("iPhone") || m.hasPrefix("iPad")) {
         return false
     }
@@ -1046,8 +907,6 @@ func isAdvAISlotNativeTrue(_ key: String, layout: MGCacheDataLayout, savedOrig: 
     return MGCacheDataCoordinator.shared.originalSlotValue(forKey: key, layout: layout, savedOriginalDict: savedOrig) ?? false
 }
 
-/// Returns true only on models equipped with the 4-microphone spatial audio array (iPhone 16 series and newer 4-mic hardware).
-/// Pre-iPhone 16 3-mic models (e.g. iPhone 15 Pro) expose a broken "录音室 (Studio)" option in Voice Memos if forced on.
 func isSpatialAudioRecHD() -> Bool {
     if case .success(let layout) = MGCacheDataCoordinator.shared.libraryLayout(),
        let slotIdx = layout.slotIndex(forKey: MGKey.spatialAudioRec) {
@@ -1142,9 +1001,6 @@ func isActionButtonHD() -> Bool {
 }
 
 // MARK: - Missing Symbol Placeholders (unblock build)
-// These definitions were previously provided by files no longer in the target.
-// They are intentionally inert so the build compiles without changing behavior.
-// Restore the real implementations from project history to re-enable these resets.
 
 struct MGCustomKey: Codable {
     var isOn: Bool = false
