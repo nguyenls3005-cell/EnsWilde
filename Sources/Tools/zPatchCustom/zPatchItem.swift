@@ -28,6 +28,26 @@ struct zPatchItem: Identifiable, Codable {
         return trimmed
     }
 
+    static func resolveDisplayName(for rawBundleID: String) -> String {
+        let clean = normalizedBundleID(rawBundleID)
+        guard !clean.isEmpty else { return "Unknown Bundle" }
+
+        installWQGrantCallbackIfNeeded()
+        if let lsName = wq_display_name(clean)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lsName.isEmpty {
+            return lsName
+        }
+        if let cached = zPatchStore.shared.cachedAppName(for: clean)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cached.isEmpty {
+            return cached
+        }
+        if let csName = CSStoreEngine.shared.record(forBundleID: clean)?.displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !csName.isEmpty {
+            return csName
+        }
+        return clean.split(separator: ".").last.map(String.init) ?? clean
+    }
+
     var fastPreviewPath: String {
         if let cached = cachedDestinationPath, !cached.isEmpty {
             return cached
@@ -167,6 +187,9 @@ final class zPatchStore: ObservableObject {
     @Published var isTweakEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(isTweakEnabled, forKey: Self.enabledKey)
+            if !isTweakEnabled {
+                UserDefaults.standard.set(false, forKey: Self.pendingApplyKey)
+            }
         }
     }
     @Published var pendingApply: Bool = false {
@@ -192,8 +215,9 @@ final class zPatchStore: ObservableObject {
 
     func reloadFromStorage() {
         let ud = UserDefaults.standard
-        isTweakEnabled = ud.bool(forKey: Self.enabledKey)
-        pendingApply = ud.bool(forKey: Self.pendingApplyKey)
+        let enabled = ud.bool(forKey: Self.enabledKey)
+        isTweakEnabled = enabled
+        pendingApply = enabled ? ud.bool(forKey: Self.pendingApplyKey) : false
 
         if let savedMap = ud.dictionary(forKey: Self.containerMapKey) as? [String: String] {
             mapLock.lock()
@@ -325,6 +349,10 @@ final class zPatchStore: ObservableObject {
     func setTweakEnabledImmediate(_ enabled: Bool) {
         isTweakEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
+        if !enabled {
+            pendingApply = false
+            UserDefaults.standard.set(false, forKey: Self.pendingApplyKey)
+        }
     }
 
     func savePatches() {
@@ -442,7 +470,7 @@ final class zPatchStore: ObservableObject {
     func saveChange(enableTweak: Bool) {
         setTweakEnabledImmediate(enableTweak)
         savePatches()
-        pendingApply = true
+        pendingApply = enableTweak
     }
 
     func applyAllUsingWorseQuery(onLog: @escaping (String) -> Void) throws {
@@ -604,7 +632,7 @@ extension zPatchStore {
             if let cached = cachedAppName(for: cleanBID), !cached.isEmpty {
                 return cached
             }
-            return cleanBID.split(separator: ".").last.map(String.init) ?? cleanBID
+            return zPatchItem.resolveDisplayName(for: cleanBID)
         }()
 
         let sourcePath = patch.sourcePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -685,7 +713,7 @@ extension zPatchStore {
             let outURL = tempDir.appendingPathComponent("\(safeBID).ens")
 
             if fm.fileExists(atPath: outURL.path) {
-                try fm.removeItem(at: outURL)
+                try fm.removeItem(atPath: outURL.path)
             }
             try data.write(to: outURL, options: .atomic)
 
