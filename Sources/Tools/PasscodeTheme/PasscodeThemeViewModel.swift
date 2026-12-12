@@ -7,8 +7,6 @@ import Foundation
 import SwiftUI
 import UIKit
 import ZIPFoundation
-import AirliftFFI
-import Network
 
 // MARK: - Preset tốc độ
 enum SpeedPreset: String, CaseIterable {
@@ -55,14 +53,76 @@ enum LogLevel: Int {
     case verbose = 2
 }
 
-// MARK: - Counter an toàn luồng
-private final class WriteCounter: @unchecked Sendable {
-    private var value = 0
-    private let lock = NSLock()
-    func increment() -> Int {
-        lock.lock(); defer { lock.unlock() }
-        value += 1
-        return value
+// MARK: - Bridge cấp quyền hotd0g cho Passcode Theme
+private enum PasscodeHotd0gBridge {
+    private static func asDict(_ raw: Any?) -> [String: Any] {
+        guard let dict = raw as? [AnyHashable: Any] else { return [:] }
+        var out: [String: Any] = [:]
+        for (k, v) in dict {
+            if let key = k as? String { out[key] = v }
+        }
+        return out
+    }
+
+    static func ensureConnected() throws {
+        let conn = asDict(hd_connect())
+        guard conn["ok"] as? Bool == true else {
+            let err = (conn["error"] as? String)
+                ?? (conn["detail"] as? String)
+                ?? "hd_connect() trả về ok = false"
+            throw NSError(
+                domain: "Hotd0g",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Kết nối hotd0g XPC thất bại: \(err)"]
+            )
+        }
+    }
+
+    @discardableResult
+    static func grantAccess(for targetPath: String) throws -> String {
+        try ensureConnected()
+
+        let canonical = (targetPath as NSString).standardizingPath
+        let isMediaOrContainer =
+            canonical == "/private/var/mobile/Media" ||
+            canonical.hasPrefix("/private/var/mobile/Media/") ||
+            canonical == "/var/mobile/Media" ||
+            canonical.hasPrefix("/var/mobile/Media/") ||
+            canonical.hasPrefix("/private/var/mobile/Containers/") ||
+            canonical.hasPrefix("/var/mobile/Containers/")
+
+        let grant: [String: Any]
+        let resolvedKey: String
+        if isMediaOrContainer {
+            grant = asDict(hd_photos_grant(canonical))
+            resolvedKey = "url"
+        } else {
+            grant = asDict(hd_fid_grant(canonical))
+            resolvedKey = "resolved"
+        }
+
+        guard grant["ok"] as? Bool == true else {
+            let detail = (grant["error"] as? String)
+                ?? (grant["detail"] as? String)
+                ?? "grant thất bại"
+            throw NSError(
+                domain: "Hotd0g",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Cấp quyền qua hotd0g thất bại (\(canonical)): \(detail)"]
+            )
+        }
+
+        let resolved = (grant[resolvedKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (resolved?.isEmpty == false) ? resolved! : canonical
+    }
+
+    static func verifyFileExists(at remotePath: String) -> Bool {
+        let res = asDict(hd_read(remotePath, 0, 16))
+        if res["ok"] as? Bool == true {
+            if let data = res["data"] as? Data, !data.isEmpty { return true }
+            if let bytes = res["bytes"] as? Int, bytes > 0 { return true }
+        }
+        return FileManager.default.fileExists(atPath: remotePath)
     }
 }
 
@@ -111,8 +171,8 @@ class PasscodeThemeViewModel: ObservableObject {
         let estFilesPerVersion = 10.0 * localeMultiplier
         let versionCount = Double(telephony.targetFolders.count)
         let totalFiles = estFilesPerVersion * versionCount
-        let writeSec = totalFiles * 0.007
-        let overhead = 0.5 + versionCount * 0.05
+        let writeSec = totalFiles * 0.002
+        let overhead = 0.25 + versionCount * 0.03
         return writeSec + overhead + Double(rebootDelayMs) / 1000
     }
 
@@ -172,7 +232,7 @@ class PasscodeThemeViewModel: ObservableObject {
             try PasscodeThemeViewModel.extractImagesRecursively(themeFolder: themeFolder)
             return (newTheme, detectedSize)
         }.value
-        
+
         var themeWithSize = result.0
         themeWithSize.detectedSize = result.1
         if result.1 == .big { themeWithSize.keySize = .big }
@@ -373,56 +433,6 @@ class PasscodeThemeViewModel: ObservableObject {
         return renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: targetPixelSize)) }
     }
 
-    // MARK: - writeDir FFI
-    nonisolated private func writeDir(
-        pairingPath: String,
-        srcDir: String,
-        targetDir: String,
-        onLogUpdate: @escaping (String) -> Void
-    ) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let (cb, ctx) = AirliftFFIBridge.makeLogCallback(onLine: onLogUpdate)
-                defer { AirliftFFIBridge.releaseLogCallback(ctx) }
-                var errPtr: UnsafeMutablePointer<CChar>? = nil
-                let res = pairingPath.withCString { pairC in
-                    srcDir.withCString { srcC in
-                        targetDir.withCString { tgtC in
-                            al_exploit_write_dir(pairC, srcC, tgtC, cb, ctx, &errPtr)
-                        }
-                    }
-                }
-                if res != 0 {
-                    let msg = errPtr != nil ? String(cString: errPtr!) : "Mã lỗi FFI: \(res)"
-                    if let e = errPtr { al_string_free(e) }
-                    continuation.resume(throwing: NSError(domain: "AirLift", code: Int(res), userInfo: [NSLocalizedDescriptionKey: msg]))
-                } else {
-                    if let e = errPtr { al_string_free(e) }
-                    continuation.resume()
-                }
-            }
-        }
-    }
-
-    // MARK: - verifyFileExists FFI
-    nonisolated private func verifyFileExists(pairingPath: String, remotePath: String) async -> Bool {
-        await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-            DispatchQueue.global(qos: .utility).async {
-                var data: UnsafeMutablePointer<UInt8>? = nil
-                var len = 0
-                var err: UnsafeMutablePointer<CChar>? = nil
-                let res = pairingPath.withCString { p in
-                    remotePath.withCString { i in
-                        al_exploit_read_file(p, i, nil, nil, &data, &len, &err)
-                    }
-                }
-                if let d = data, len > 0 { al_bytes_free(d, len) }
-                if let e = err { al_string_free(e) }
-                c.resume(returning: res == 0 && len > 0)
-            }
-        }
-    }
-
     // MARK: - fastStage
     nonisolated private func fastStage(
         processedFiles: [(filename: String, sourceURL: URL, digit: String, needsResize: Bool)],
@@ -487,25 +497,23 @@ class PasscodeThemeViewModel: ObservableObject {
         return n + 1
     }
 
-    // MARK: - writeOneVersion
-    nonisolated private func writeOneVersion(
-        versionName: String,
-        targetPath: String,
-        stagePath: String,
-        pairPath: String,
-        sampleFile: String,
+    // MARK: - Ghi trực tiếp qua sandbox token hotd0g
+    nonisolated private func copyStageToTargetWithHotd0g(
+        stageDir: URL,
+        targetDir: String,
         totalPerVersion: Int,
-        shouldVerify: Bool,
-        bq: WorseQuery,
         logLevel: LogLevel,
-        retryAttempts: Int,
         onLogUpdate: @escaping (String) -> Void
-    ) async throws {
-        if bq.grantAccess(atPath: targetPath).0 {
-            try? FileManager.default.removeItem(atPath: targetPath)
-        }
-        try? FileManager.default.createDirectory(atPath: targetPath, withIntermediateDirectories: true)
+    ) throws {
+        let fm = FileManager.default
+        let resolvedTargetDir = try PasscodeHotd0gBridge.grantAccess(for: targetDir)
 
+        if fm.fileExists(atPath: resolvedTargetDir) {
+            try? fm.removeItem(atPath: resolvedTargetDir)
+        }
+        try fm.createDirectory(atPath: resolvedTargetDir, withIntermediateDirectories: true)
+
+        let items = try fm.contentsOfDirectory(atPath: stageDir.path)
         let logBatch: Int = {
             switch logLevel {
             case .silent:  return 999_999
@@ -514,50 +522,71 @@ class PasscodeThemeViewModel: ObservableObject {
             }
         }()
 
+        let targetBaseURL = URL(fileURLWithPath: resolvedTargetDir, isDirectory: true)
+        for (idx, item) in items.enumerated() {
+            let srcURL = stageDir.appendingPathComponent(item)
+            let dstURL = targetBaseURL.appendingPathComponent(item)
+            if fm.fileExists(atPath: dstURL.path) {
+                try? fm.removeItem(at: dstURL)
+            }
+            try fm.copyItem(at: srcURL, to: dstURL)
+
+            let current = idx + 1
+            if current % logBatch == 0 || current == totalPerVersion {
+                let msg = "  \(current)/\(totalPerVersion): write file \(item)"
+                DispatchQueue.main.async { onLogUpdate(msg) }
+            }
+        }
+    }
+
+    // MARK: - writeOneVersion (hotd0g PoC)
+    nonisolated private func writeOneVersion(
+        versionName: String,
+        targetPath: String,
+        stageDir: URL,
+        sampleFile: String,
+        totalPerVersion: Int,
+        shouldVerify: Bool,
+        logLevel: LogLevel,
+        retryAttempts: Int,
+        onLogUpdate: @escaping (String) -> Void
+    ) async throws {
         let maxAttempts = max(1, min(3, retryAttempts))
         var lastError: Error?
+
         for attempt in 1...maxAttempts {
-            let counter = WriteCounter()
             do {
-                try await writeDir(
-                    pairingPath: pairPath,
-                    srcDir: stagePath,
+                try copyStageToTargetWithHotd0g(
+                    stageDir: stageDir,
                     targetDir: targetPath,
-                    onLogUpdate: { line in
-                        let current = counter.increment()
-                        guard current % logBatch == 0 || current == totalPerVersion else { return }
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        let body = trimmed.lowercased().hasPrefix("write") ? trimmed : "write file \(trimmed)"
-                        let msg = "  \(current)/\(totalPerVersion): \(body)"
-                        DispatchQueue.main.async { onLogUpdate(msg) }
-                    }
+                    totalPerVersion: totalPerVersion,
+                    logLevel: logLevel,
+                    onLogUpdate: onLogUpdate
                 )
 
                 guard shouldVerify else { return }
 
-                let ok = await verifyFileExists(pairingPath: pairPath, remotePath: "\(targetPath)/\(sampleFile)")
+                let resolvedDir = (try? PasscodeHotd0gBridge.grantAccess(for: targetPath)) ?? targetPath
+                let samplePath = (resolvedDir as NSString).appendingPathComponent(sampleFile)
+                let ok = PasscodeHotd0gBridge.verifyFileExists(at: samplePath)
                 if ok { return }
 
                 DispatchQueue.main.async {
                     onLogUpdate("  ⚠️ Attempt \(attempt)/\(maxAttempts) verify FAIL, retry...")
                 }
-                if bq.grantAccess(atPath: targetPath).0 {
-                    try? FileManager.default.removeItem(atPath: targetPath)
-                }
-                try? FileManager.default.createDirectory(atPath: targetPath, withIntermediateDirectories: true)
             } catch {
                 lastError = error
                 DispatchQueue.main.async {
                     onLogUpdate("  ⚠️ Attempt \(attempt)/\(maxAttempts) error: \(error.localizedDescription)")
                 }
                 if attempt < maxAttempts {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                 }
             }
         }
+
         throw NSError(
-            domain: "AirLift",
+            domain: "Hotd0g",
             code: -40,
             userInfo: [NSLocalizedDescriptionKey: "Ghi \(versionName) thất bại sau \(maxAttempts) lần. Lỗi cuối: \(lastError?.localizedDescription ?? "verify fail")"]
         )
@@ -592,24 +621,12 @@ class PasscodeThemeViewModel: ObservableObject {
             }
         let totalVersions = versions.count
 
-        onLogUpdate("[1/6] Prepare: Lang=\(language.displayName), Bold=\(boldMode.rawValue), Ver=\(telephony.displayName)")
-        onLogUpdate("  → Preset: \(speedPreset.displayName) · verify=\(verifyAfterWrite ? (verifyAllVersions ? "all" : "last") : "off") · reboot=\(rebootDelayMs)ms · retry=\(retryAttempts)")
+        onLogUpdate("[1/5] Prepare: Lang=\(language.displayName), Bold=\(boldMode.rawValue), Ver=\(telephony.displayName)")
+        onLogUpdate("  → Backend: hotd0g XPC · Preset: \(speedPreset.displayName) · verify=\(verifyAfterWrite ? (verifyAllVersions ? "all" : "last") : "off") · retry=\(retryAttempts)")
         onLogUpdate("  → Sẽ ghi \(totalVersions) folder: \(versions.joined(separator: " → "))")
 
-        let pairingURL = URL.documentsDirectory.appendingPathComponent("pairingFile.plist")
-        guard FileManager.default.fileExists(atPath: pairingURL.path) else {
-            throw NSError(domain: "AirLift", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy Pairing File."])
-        }
-        guard NetworkStatus.isVPNTunnelPresent() else {
-            throw NSError(domain: "AirLift", code: -10, userInfo: [NSLocalizedDescriptionKey: "VPN chưa bật."])
-        }
-
-        onLogUpdate("[3/6] Dò tunnel (song song với process)...")
-        let logCb = onLogUpdate
-        let tunnelTask = Task.detached(priority: .userInitiated) {
-            await AirliftHostResolver.bestAvailable(log: logCb) != nil
-        }
-        defer { tunnelTask.cancel() }
+        try PasscodeHotd0gBridge.ensureConnected()
+        onLogUpdate("[2/5] hotd0g VoiceShortcuts XPC connected")
 
         let tProcess = Date()
         let processedFiles = try processThemeFiles(theme: theme, language: language, boldMode: boldMode)
@@ -617,7 +634,7 @@ class PasscodeThemeViewModel: ObservableObject {
         guard !processedFiles.isEmpty else { throw PasscodeThemeError.noImagesProcessed }
 
         let stageDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("airlift_passthm_\(UUID().uuidString)")
+            .appendingPathComponent("hotd0g_passthm_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: stageDir) }
 
@@ -625,40 +642,26 @@ class PasscodeThemeViewModel: ObservableObject {
         let totalPerVersion = try fastStage(processedFiles: processedFiles, theme: theme, stageDir: stageDir)
         let stageMs = Int(Date().timeIntervalSince(tStage) * 1000)
 
-        onLogUpdate("[2/6] Matrix: \(totalPerVersion) file/version × \(totalVersions) = \(totalPerVersion * totalVersions) file (process \(processMs)ms, stage \(stageMs)ms)")
+        onLogUpdate("[3/5] Matrix: \(totalPerVersion) file/version × \(totalVersions) = \(totalPerVersion * totalVersions) file (process \(processMs)ms, stage \(stageMs)ms)")
 
-        let tTunnel = Date()
-        let tunnelOK = await tunnelTask.value
-        let tunnelMs = Int(Date().timeIntervalSince(tTunnel) * 1000)
-        if !tunnelOK {
-            throw NSError(domain: "AirLift", code: -3, userInfo: [NSLocalizedDescriptionKey: "Không kết nối được tới VPN."])
-        }
-        onLogUpdate("[3/6] Tunnel OK (await \(tunnelMs)ms)")
-
-        let pairPath = pairingURL.path
-        let stagePath = stageDir.path
         let sampleFile = processedFiles.first!.filename
-
-        let bq = WorseQuery()
         var perVersionTimes: [(String, Int)] = []
         let tWrite = Date()
 
         for (idx, versionName) in versions.enumerated() {
-            let targetPath = "/var/mobile/Library/Caches/\(versionName)"
+            let targetPath = "/private/var/mobile/Library/Caches/\(versionName)"
             let tVer = Date()
             let isLastVersion = (idx == totalVersions - 1)
             let shouldVerify = verifyAfterWrite && (verifyAllVersions || isLastVersion)
-            onLogUpdate("[4/6] Version \(idx+1)/\(totalVersions): \(versionName)\(shouldVerify ? " (verify)" : "")")
+            onLogUpdate("[4/5] Version \(idx+1)/\(totalVersions): \(versionName)\(shouldVerify ? " (verify)" : "")")
 
             try await writeOneVersion(
                 versionName: versionName,
                 targetPath: targetPath,
-                stagePath: stagePath,
-                pairPath: pairPath,
+                stageDir: stageDir,
                 sampleFile: sampleFile,
                 totalPerVersion: totalPerVersion,
                 shouldVerify: shouldVerify,
-                bq: bq,
                 logLevel: logLevel,
                 retryAttempts: retryAttempts,
                 onLogUpdate: onLogUpdate
@@ -677,17 +680,17 @@ class PasscodeThemeViewModel: ObservableObject {
         let writeMs = Int(Date().timeIntervalSince(tWrite) * 1000)
         let totalMs = Int(Date().timeIntervalSince(startTime) * 1000)
 
-        onLogUpdate("[5/6] Done")
+        onLogUpdate("[5/5] Done")
         onLogUpdate("  Tổng file: \(totalPerVersion * totalVersions)")
         for (name, ms) in perVersionTimes {
             onLogUpdate("  • \(name): \(ms)ms")
         }
         onLogUpdate("  Write: \(writeMs)ms")
         onLogUpdate(String(format: "  ⏱ Elapsed (từ lúc ấn Apply): %.2fs", Double(totalMs) / 1000))
-        onLogUpdate("[6/6] Reset Theme & Reboot để áp dụng")
+        onLogUpdate("  → Reboot / Respring để áp dụng Passcode Theme")
     }
 
-    // MARK: - Reset
+    // MARK: - Reset (hotd0g PoC)
     func resetTheme(store: ToolStore, onLogUpdate: @escaping (String) -> Void) async throws {
         guard activeTaskID == nil else { return }
         let myID = UUID()
@@ -701,16 +704,19 @@ class PasscodeThemeViewModel: ObservableObject {
         let telephony = self.store.globalTelephonyVersion
         var seen = Set<String>()
         let versions = telephony.targetFolders.filter { seen.insert($0).inserted }
-        let cacheDirs = versions.map { "/var/mobile/Library/Caches/\($0)" }
+        let cacheDirs = versions.map { "/private/var/mobile/Library/Caches/\($0)" }
 
-        let bq = WorseQuery()
+        try PasscodeHotd0gBridge.ensureConnected()
+        let fm = FileManager.default
         for dir in cacheDirs {
-            if bq.grantAccess(atPath: dir).0 {
-                try? FileManager.default.removeItem(atPath: dir)
-                try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let resolved = try PasscodeHotd0gBridge.grantAccess(for: dir)
+            if fm.fileExists(atPath: resolved) {
+                try? fm.removeItem(atPath: resolved)
             }
+            try? fm.createDirectory(atPath: resolved, withIntermediateDirectories: true)
         }
-        onLogUpdate("Đã xoá Passcode Theme (\(versions.count) folder: \(versions.joined(separator: ", ")))")
+
+        onLogUpdate("Đã xoá Passcode Theme qua hotd0g (\(versions.count) folder: \(versions.joined(separator: ", ")))")
         onLogUpdate("Đang khởi động lại...")
         try await Task.sleep(nanoseconds: UInt64(rebootDelayMs) * 1_000_000)
         RebootHelper.rebootDevice()
