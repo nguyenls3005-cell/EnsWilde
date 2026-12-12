@@ -9,6 +9,10 @@ enum Hotd0gBridge {
     private static let noReplyCooldown: TimeInterval = 15
     private static let connectCacheTTL: TimeInterval = 5
 
+    private static func asDict(_ raw: Any?) -> [AnyHashable: Any]? {
+        return raw as? [AnyHashable: Any]
+    }
+
     static func isInCooldown() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -51,7 +55,7 @@ enum Hotd0gBridge {
             return true
         }
 
-        let info = hd_connect()
+        let info = asDict(hd_connect())
         let ok = (info?["ok"] as? Bool) ?? false
         if ok {
             lock.lock()
@@ -79,7 +83,9 @@ enum Hotd0gBridge {
         let wqOK = wq.grantAccess(path: std, requireWrite: requireWrite, allowFsgetpathFallback: true).0
 
         let fm = FileManager.default
-        let isDir = (try? std.asNSURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? fm.directoryExists(atPath: std)
+        var isDirFlag: ObjCBool = false
+        let exists = fm.fileExists(atPath: std, isDirectory: &isDirFlag)
+        let isDir = exists ? isDirFlag.boolValue : ((try? URL(fileURLWithPath: std).resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
         let targetDir = isDir ? std : (std as NSString).deletingLastPathComponent
 
         lock.lock()
@@ -101,13 +107,13 @@ enum Hotd0gBridge {
 
         var hotd0gOK = false
         if isMediaOrContainer {
-            let res = hd_photos_grant(targetDir)
+            let res = asDict(hd_photos_grant(targetDir as NSString))
             if isNoReplyMessage(res) { markNoReply() }
             hotd0gOK = (res?["ok"] as? Bool) == true
         } else {
-            let r1 = hd_fid_grant(targetDir)
+            let r1 = asDict(hd_fid_grant(targetDir as NSString))
             if isNoReplyMessage(r1) { markNoReply() }
-            let r2 = r1?["ok"] as? Bool == true ? r1 : hd_grant(targetDir)
+            let r2 = (r1?["ok"] as? Bool) == true ? r1 : asDict(hd_grant(targetDir as NSString))
             if isNoReplyMessage(r2) { markNoReply() }
             hotd0gOK = (r1?["ok"] as? Bool) == true || (r2?["ok"] as? Bool) == true
         }
@@ -132,7 +138,7 @@ enum Hotd0gBridge {
             var ok = false
 
             while true {
-                guard let res = hd_read(std, offset, chunkSize) else { break }
+                guard let res = asDict(hd_read(std as NSString, offset, chunkSize)) else { break }
                 if isNoReplyMessage(res) {
                     markNoReply()
                     break
@@ -143,6 +149,11 @@ enum Hotd0gBridge {
                     result.append(chunk)
                     offset += UInt64(chunk.count)
                     if UInt64(chunk.count) < chunkSize { break }
+                } else if let nsChunk = res["data"] as? NSData, nsChunk.length > 0 {
+                    let dataChunk = Data(referencing: nsChunk)
+                    result.append(dataChunk)
+                    offset += UInt64(dataChunk.count)
+                    if UInt64(dataChunk.count) < chunkSize { break }
                 } else {
                     break
                 }
@@ -189,16 +200,5 @@ enum Hotd0gBridge {
         }
         _ = Darwin.fsync(fd)
         return totalWritten == data.count
-    }
-}
-
-private extension String {
-    var asNSURL: NSURL { self as NSURL }
-}
-
-private extension FileManager {
-    func directoryExists(atPath path: String) -> Bool {
-        var isDir: ObjCBool = false
-        return fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
     }
 }
