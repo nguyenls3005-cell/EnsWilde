@@ -41,7 +41,7 @@ static NSData * _Nullable MGCopyMachOSection(const struct mach_header_64 *header
         *outAddress = (uint64_t)start;
     }
 
-    return [NSData dataWithBytes:(const void *)start length:(NSUInteger)section->size];
+    return [NSData dataWithBytesNoCopy:(void *)start length:(NSUInteger)section->size freeWhenDone:NO];
 }
 
 NSDictionary<NSString *, id> * _Nullable MGCopyMobileGestaltImage(void) {
@@ -76,7 +76,7 @@ NSDictionary<NSString *, id> * _Nullable MGCopyMobileGestaltImage(void) {
                 return;
             }
 
-            NSMutableArray<NSData *> *constants = [NSMutableArray array];
+            NSMutableArray<NSData *> *constants = [NSMutableArray arrayWithCapacity:3];
             const char *constSegments[] = { "__AUTH_CONST", "__DATA_CONST", "__DATA" };
             size_t segmentCount = sizeof(constSegments) / sizeof(constSegments[0]);
 
@@ -106,10 +106,6 @@ NSDictionary<NSString *, id> * _Nullable MGCopyLoadedMobileGestaltImage(void) {
 #if TARGET_OS_SIMULATOR
     return nil;
 #else
-    NSDictionary<NSString *, id> *img = MGCopyMobileGestaltImage();
-    if (!img) {
-        return nil;
-    }
-    return [NSDictionary dictionaryWithDictionary:img];
+    return MGCopyMobileGestaltImage();
 #endif
 }
