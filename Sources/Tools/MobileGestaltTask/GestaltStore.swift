@@ -929,7 +929,7 @@ class GestaltStore: ObservableObject {
 }
 
 private extension NSDictionary {
-    convenience init?(mgPlistData data: Data) {
+    @objc convenience init?(mgPlistData data: Data) {
         guard let obj = try? PropertyListSerialization.propertyList(
             from: data,
             options: [.mutableContainersAndLeaves],
@@ -942,7 +942,7 @@ private extension NSDictionary {
 }
 
 private extension NSMutableDictionary {
-    convenience init?(mgPlistData data: Data) {
+    @objc convenience init?(mgPlistData data: Data) {
         guard let obj = try? PropertyListSerialization.propertyList(
             from: data,
             options: [.mutableContainersAndLeaves],
