@@ -7,6 +7,8 @@ enum AppleWalletTask {
             if let ok = dict["ok"] as? Bool { return ok ? 0 : -1 }
             if let code = dict["code"] as? Int32 { return code }
             if let code = dict["code"] as? Int { return Int32(code) }
+            if let code = dict["status"] as? Int32 { return code }
+            if let code = dict["status"] as? Int { return Int32(code) }
         }
         if let num = raw as? Int32 { return num }
         if let num = raw as? Int { return Int32(num) }
@@ -43,7 +45,7 @@ enum AppleWalletTask {
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingDir) }
 
-        log("Đang kết nối hotd0g daemon...")
+        log("Đang kết nối tới hotd0g daemon...")
         let connectStatus = hotd0gConnectStatus()
         if connectStatus != 0 {
             throw NSError(
@@ -72,6 +74,9 @@ enum AppleWalletTask {
             }
             if let placeData = card.loadAssetData(fileName: "PlaceHolder") {
                 try placeData.write(to: cardStageDir.appendingPathComponent("PlaceHolder"), options: .atomic)
+            }
+            if let previewData = card.loadAssetData(fileName: "Preview") {
+                try previewData.write(to: cardStageDir.appendingPathComponent("Preview"), options: .atomic)
             }
             if let passData = card.loadPassJSON() {
                 try passData.write(to: cardStageDir.appendingPathComponent("pass.json"), options: .atomic)
