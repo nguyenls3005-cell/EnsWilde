@@ -5,7 +5,9 @@ struct ThemesUIView: View {
     @ObservedObject var toolStore: ToolStore
     let globalPrefsURL: URL
     let springboardPrefsURL: URL
-    
+
+    @AppStorage("themesUIEnabled") private var persistedThemesUIEnabled: Bool = false
+
     @State private var solariumForceFallback = false
     @State private var disableSolarium = false
     @State private var ignoreSolariumLinkedOnCheck = false
@@ -14,60 +16,106 @@ struct ThemesUIView: View {
     @State private var disableSpecularMotion = false
     @State private var disableOuterRefraction = false
     @State private var allowHDR = true
-    
     @State private var suppressDynamicIsland = false
-    
+
+    @State private var isRunning = false
+    @State private var statusMessage = ""
+    @State private var alertTitle = ""
+    @State private var alertMessage = ""
+    @State private var showAlert = false
+
     var body: some View {
         Form {
             Section(L("themes_ui_title")) {
                 Toggle(L("enable_tool"), isOn: $toolStore.themesUIEnabled)
+                    .onChange(of: toolStore.themesUIEnabled) { _, newValue in
+                        persistedThemesUIEnabled = newValue
+                        UserDefaults.standard.set(newValue, forKey: "themesUIEnabled")
+                        saveLocalPrefsOnly()
+                    }
             }
 
             Section(header: Text(L("section_liquid_glass"))) {
                 Toggle(L("themes_force_fallback"), isOn: $solariumForceFallback)
-                    .onChange(of: solariumForceFallback) { autoSave() }
+                    .onChange(of: solariumForceFallback) { _, _ in saveLocalPrefsOnly() }
 
                 Toggle(L("themes_disable_swiftui"), isOn: $disableSolarium)
-                    .onChange(of: disableSolarium) { autoSave() }
+                    .onChange(of: disableSolarium) { _, _ in saveLocalPrefsOnly() }
 
                 Toggle(L("themes_ignore_check"), isOn: $ignoreSolariumLinkedOnCheck)
-                    .onChange(of: ignoreSolariumLinkedOnCheck) { autoSave() }
+                    .onChange(of: ignoreSolariumLinkedOnCheck) { _, _ in saveLocalPrefsOnly() }
 
                 Toggle(L("themes_disable_glass_time"), isOn: $disallowGlassTime)
-                    .onChange(of: disallowGlassTime) { autoSave() }
+                    .onChange(of: disallowGlassTime) { _, _ in saveLocalPrefsOnly() }
 
                 Toggle(L("themes_disable_glass_dock"), isOn: $disableGlassDock)
-                    .onChange(of: disableGlassDock) { autoSave() }
+                    .onChange(of: disableGlassDock) { _, _ in saveLocalPrefsOnly() }
 
                 Toggle(L("themes_disable_specular"), isOn: $disableSpecularMotion)
-                    .onChange(of: disableSpecularMotion) { autoSave() }
+                    .onChange(of: disableSpecularMotion) { _, _ in saveLocalPrefsOnly() }
 
                 Toggle(L("themes_disable_refraction"), isOn: $disableOuterRefraction)
-                    .onChange(of: disableOuterRefraction) { autoSave() }
+                    .onChange(of: disableOuterRefraction) { _, _ in saveLocalPrefsOnly() }
 
                 Toggle(L("themes_disable_hdr"), isOn: Binding(
                     get: { !allowHDR },
                     set: { allowHDR = !$0 }
                 ))
-                .onChange(of: allowHDR) { autoSave() }
+                .onChange(of: allowHDR) { _, _ in saveLocalPrefsOnly() }
             }
 
             Section(header: Text(L("themes_springboard_section"))) {
                 Toggle(L("themes_hide_dynamic_island"), isOn: $suppressDynamicIsland)
-                    .onChange(of: suppressDynamicIsland) { autoSave() }
+                    .onChange(of: suppressDynamicIsland) { _, _ in saveLocalPrefsOnly() }
             }
 
             Section(header: Text(L("section_save_settings"))) {
-                Button(L("themes_reset_button"), role: .destructive) {
-                    resetAllSettings()
+                Button {
+                    saveAndApplySolarium()
+                } label: {
+                    HStack {
+                        Image(systemName: "square.and.arrow.down")
+                        Text("Save Changes & Delete Solarium")
+                    }
+                }
+                .disabled(isRunning)
+
+                Button(role: .destructive) {
+                    revertAndRestore()
+                } label: {
+                    HStack {
+                        Image(systemName: "arrow.counterclockwise")
+                        Text(L("themes_reset_button"))
+                    }
+                }
+                .disabled(isRunning)
+            }
+
+            if !statusMessage.isEmpty {
+                Section(header: Text("Status")) {
+                    HStack {
+                        if isRunning {
+                            ProgressView()
+                                .padding(.trailing, 6)
+                        }
+                        Text(statusMessage)
+                            .font(.footnote)
+                    }
                 }
             }
         }
+        .padding(.bottom, 84)
         .headerProminence(.increased)
         .navigationTitle(L("themes_ui_title"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            toolStore.themesUIEnabled = persistedThemesUIEnabled
             loadAllPreferences()
+        }
+        .alert(alertTitle, isPresented: $showAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage)
         }
     }
 
@@ -90,11 +138,9 @@ struct ThemesUIView: View {
                 suppressDynamicIsland = (dict["SBSuppressDynamicIslandCompletely"] as? Bool) ?? false
             }
         }
-        
-        autoSave()
     }
 
-    private func autoSave() {
+    private func saveLocalPrefsOnly() {
         let globalDict = NSMutableDictionary()
         if solariumForceFallback { globalDict["SolariumForceFallback"] = true }
         if disableSolarium { globalDict["com.apple.SwiftUI.DisableSolarium"] = true }
@@ -108,11 +154,40 @@ struct ThemesUIView: View {
 
         let sbDict: NSDictionary = ["SBSuppressDynamicIslandCompletely": suppressDynamicIsland]
         try? sbDict.write(to: springboardPrefsURL)
-
-        toolStore.themesUIEnabled = true
     }
 
-    private func resetAllSettings() {
+    private func saveAndApplySolarium() {
+        guard !isRunning else { return }
+        isRunning = true
+        persistedThemesUIEnabled = toolStore.themesUIEnabled
+        UserDefaults.standard.set(toolStore.themesUIEnabled, forKey: "themesUIEnabled")
+        saveLocalPrefsOnly()
+        GLOBAL_LOG.beginNewSession(header: "=== Themes UI · Save & Delete Solarium ===")
+
+        Task { @MainActor in
+            do {
+                try await Hotd0gSolariumTask.deleteSolariumKeys { msg in
+                    statusMessage = msg
+                }
+                isRunning = false
+                alertTitle = "Success"
+                alertMessage = "Saved settings and deleted Solarium keys in Global.plist. Respring to apply."
+                showAlert = true
+            } catch {
+                isRunning = false
+                statusMessage = error.localizedDescription
+                alertTitle = "Error"
+                alertMessage = error.localizedDescription
+                showAlert = true
+            }
+        }
+    }
+
+    private func revertAndRestore() {
+        guard !isRunning else { return }
+        isRunning = true
+        GLOBAL_LOG.beginNewSession(header: "=== Themes UI · Revert & Restore ===")
+
         solariumForceFallback = false
         disableSolarium = false
         ignoreSolariumLinkedOnCheck = false
@@ -122,9 +197,30 @@ struct ThemesUIView: View {
         disableOuterRefraction = false
         allowHDR = true
         suppressDynamicIsland = false
-        autoSave()
+        toolStore.themesUIEnabled = false
+        persistedThemesUIEnabled = false
+        UserDefaults.standard.set(false, forKey: "themesUIEnabled")
+        saveLocalPrefsOnly()
+
+        Task { @MainActor in
+            do {
+                try await Hotd0gSolariumTask.restoreBackup { msg in
+                    statusMessage = msg
+                }
+                isRunning = false
+                alertTitle = "Restored"
+                alertMessage = "Reset toggles and restored Global.plist backup. Respring to apply."
+                showAlert = true
+            } catch {
+                isRunning = false
+                statusMessage = error.localizedDescription
+                alertTitle = "Error"
+                alertMessage = error.localizedDescription
+                showAlert = true
+            }
+        }
     }
-    
+
     init(toolStore: ToolStore) {
         self.toolStore = toolStore
         let documentsDirectory = URL.documentsDirectory
