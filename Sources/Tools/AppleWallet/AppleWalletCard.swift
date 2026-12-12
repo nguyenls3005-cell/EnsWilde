@@ -1,95 +1,22 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Apple Wallet Card Model
-struct AppleWalletCard: Identifiable, Codable {
-    let id: String  // Card ID from passd
+struct AppleWalletCard: Identifiable, Codable, Equatable {
+    let id: String
     var name: String
     var enabled: Bool
-    var useRetina: Bool  // true = @3x, false = @2x
-
-    var backgroundImageData: Data? {
-        get { loadImageFromDocuments(fileName: cardBackgroundFileName) }
-        set { saveImageToDocuments(data: newValue, fileName: cardBackgroundFileName) }
-    }
-
-    var frontFaceImageData: Data? {
-        get { loadImageFromDocuments(fileName: "FrontFace") }
-        set { saveImageToDocuments(data: newValue, fileName: "FrontFace") }
-    }
-
-    var placeHolderImageData: Data? {
-        get { loadImageFromDocuments(fileName: "PlaceHolder") }
-        set { saveImageToDocuments(data: newValue, fileName: "PlaceHolder") }
-    }
-
-    var previewImageData: Data? {
-        get { loadImageFromDocuments(fileName: "Preview") }
-        set { saveImageToDocuments(data: newValue, fileName: "Preview") }
-    }
+    var useRetina: Bool
 
     var cardBackgroundFileName: String {
         useRetina ? "cardBackgroundCombined@3x.png" : "cardBackgroundCombined@2x.png"
     }
 
-    private var cardFolderURL: URL {
+    var cardFolderURL: URL {
         URL.documentsDirectory
-            .appendingPathComponent("WalletCards")
-            .appendingPathComponent(id)
+            .appendingPathComponent("WalletCards", isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
     }
 
-    init(id: String, name: String) {
-        self.id = id
-        self.name = name
-        self.enabled = false
-        self.useRetina = false
-
-        createCardFolder()
-        copyDefaultImagesFromResources()
-    }
-
-    private func createCardFolder() {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: cardFolderURL.path) {
-            try? fm.createDirectory(at: cardFolderURL, withIntermediateDirectories: true)
-        }
-    }
-
-    private func copyDefaultImagesFromResources() {
-        let defaultImages = ["FrontFace", "PlaceHolder", "Preview"]
-        for imageName in defaultImages {
-            let destURL = cardFolderURL.appendingPathComponent(imageName)
-            if !FileManager.default.fileExists(atPath: destURL.path) {
-                if let imageData = Self.loadResourceImage(named: imageName) {
-                    try? imageData.write(to: destURL)
-                }
-            }
-        }
-    }
-
-    private func loadImageFromDocuments(fileName: String) -> Data? {
-        let fileURL = cardFolderURL.appendingPathComponent(fileName)
-        return try? Data(contentsOf: fileURL)
-    }
-
-    private mutating func saveImageToDocuments(data: Data?, fileName: String) {
-        createCardFolder()
-        let fileURL = cardFolderURL.appendingPathComponent(fileName)
-        guard let data = data else {
-            try? FileManager.default.removeItem(at: fileURL)
-            return
-        }
-        try? data.write(to: fileURL)
-    }
-
-    private static func loadResourceImage(named name: String) -> Data? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: nil) else {
-            return nil
-        }
-        return try? Data(contentsOf: url)
-    }
-
-    // MARK: - pass.json Support
     var passJSONFileURL: URL {
         cardFolderURL.appendingPathComponent("pass.json")
     }
@@ -98,18 +25,99 @@ struct AppleWalletCard: Identifiable, Codable {
         FileManager.default.fileExists(atPath: passJSONFileURL.path)
     }
 
-    func loadPassJSON() -> Data? {
-        guard hasPassJSON else { return nil }
-        return try? Data(contentsOf: passJSONFileURL)
+    init(id: String, name: String) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = name
+        self.enabled = false
+        self.useRetina = false
+
+        ensureCardFolder()
+        copyDefaultImagesFromResources()
     }
 
-    mutating func savePassJSON(_ data: Data?) {
-        createCardFolder()
-        guard let data = data else {
+    @discardableResult
+    func ensureCardFolder() -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: cardFolderURL.path) { return true }
+        do {
+            try fm.createDirectory(at: cardFolderURL, withIntermediateDirectories: true)
+            return true
+        } catch {
+            print("Failed to create card folder: \(error)")
+            return false
+        }
+    }
+
+    private func copyDefaultImagesFromResources() {
+        let defaultImages = ["FrontFace", "PlaceHolder", "Preview"]
+        let fm = FileManager.default
+        for imageName in defaultImages {
+            let destURL = cardFolderURL.appendingPathComponent(imageName)
+            guard !fm.fileExists(atPath: destURL.path),
+                  let imageData = Self.loadResourceImage(named: imageName) else { continue }
+            try? imageData.write(to: destURL, options: .atomic)
+        }
+    }
+
+    func loadAssetData(fileName: String) -> Data? {
+        let fileURL = cardFolderURL.appendingPathComponent(fileName)
+        return try? Data(contentsOf: fileURL, options: .mappedIfSafe)
+    }
+
+    func saveAssetData(_ data: Data?, fileName: String) {
+        guard ensureCardFolder() else { return }
+        let fileURL = cardFolderURL.appendingPathComponent(fileName)
+        guard let data else {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    var backgroundImageData: Data? {
+        get { loadAssetData(fileName: cardBackgroundFileName) }
+        set { saveAssetData(newValue, fileName: cardBackgroundFileName) }
+    }
+
+    var frontFaceImageData: Data? {
+        get { loadAssetData(fileName: "FrontFace") }
+        set { saveAssetData(newValue, fileName: "FrontFace") }
+    }
+
+    var placeHolderImageData: Data? {
+        get { loadAssetData(fileName: "PlaceHolder") }
+        set { saveAssetData(newValue, fileName: "PlaceHolder") }
+    }
+
+    var previewImageData: Data? {
+        get { loadAssetData(fileName: "Preview") }
+        set { saveAssetData(newValue, fileName: "Preview") }
+    }
+
+    private static func loadResourceImage(named name: String) -> Data? {
+        if let url = Bundle.main.url(forResource: name, withExtension: nil),
+           let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            return data
+        }
+        if let uiImage = UIImage(named: name),
+           let pngData = uiImage.pngData() {
+            return pngData
+        }
+        return nil
+    }
+
+    func loadPassJSON() -> Data? {
+        guard hasPassJSON else { return nil }
+        return try? Data(contentsOf: passJSONFileURL, options: .mappedIfSafe)
+    }
+
+    func savePassJSON(_ data: Data?) {
+        guard ensureCardFolder() else { return }
+        guard let data else {
             try? FileManager.default.removeItem(at: passJSONFileURL)
             return
         }
-        try? data.write(to: passJSONFileURL)
+        try? data.write(to: passJSONFileURL, options: .atomic)
     }
 
     func getPrimaryAccountSuffix() -> String? {
@@ -120,24 +128,25 @@ struct AppleWalletCard: Identifiable, Codable {
         return json["primaryAccountSuffix"] as? String
     }
 
-    mutating func setPrimaryAccountSuffix(_ value: String) {
+    func setPrimaryAccountSuffix(_ value: String) {
         guard let data = loadPassJSON(),
               var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
         }
-        json["primaryAccountSuffix"] = value
-        guard let updatedData = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) else {
-            return
-        }
+        json["primaryAccountSuffix"] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let updatedData = try? JSONSerialization.data(
+            withJSONObject: json,
+            options: [.prettyPrinted, .sortedKeys]
+        ) else { return }
         savePassJSON(updatedData)
     }
 
-    mutating func deletePassJSON() {
+    func deletePassJSON() {
         savePassJSON(nil)
     }
 }
 
-// MARK: - Apple Wallet Store
+@MainActor
 final class AppleWalletStore: ObservableObject {
     @Published var cards: [AppleWalletCard] = []
     @AppStorage("AppleWalletEnabled") var appleWalletEnabled: Bool = false
@@ -150,9 +159,10 @@ final class AppleWalletStore: ObservableObject {
     }
 
     func loadCards() {
-        guard FileManager.default.fileExists(atPath: cardsFileURL.path) else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: cardsFileURL.path) else { return }
         do {
-            let data = try Data(contentsOf: cardsFileURL)
+            let data = try Data(contentsOf: cardsFileURL, options: .mappedIfSafe)
             cards = try JSONDecoder().decode([AppleWalletCard].self, from: data)
         } catch {
             print("Failed to load wallet cards: \(error)")
@@ -169,27 +179,25 @@ final class AppleWalletStore: ObservableObject {
     }
 
     func addCard(_ card: AppleWalletCard) {
-        if !cards.contains(where: { $0.id == card.id }) {
-            cards.append(card)
-            saveCards()
-        }
+        guard !card.id.isEmpty, !cards.contains(where: { $0.id == card.id }) else { return }
+        cards.append(card)
+        saveCards()
     }
 
     func updateCard(_ card: AppleWalletCard) {
-        if let index = cards.firstIndex(where: { $0.id == card.id }) {
-            cards[index] = card
-            saveCards()
-        }
+        guard let index = cards.firstIndex(where: { $0.id == card.id }) else { return }
+        cards[index] = card
+        saveCards()
     }
 
     func deleteCard(_ card: AppleWalletCard) {
         cards.removeAll { $0.id == card.id }
         saveCards()
 
-        let cardFolderURL = URL.documentsDirectory
-            .appendingPathComponent("WalletCards")
-            .appendingPathComponent(card.id)
-        try? FileManager.default.removeItem(at: cardFolderURL)
+        let folderURL = URL.documentsDirectory
+            .appendingPathComponent("WalletCards", isDirectory: true)
+            .appendingPathComponent(card.id, isDirectory: true)
+        try? FileManager.default.removeItem(at: folderURL)
     }
 
     func enabledCards() -> [AppleWalletCard] {
