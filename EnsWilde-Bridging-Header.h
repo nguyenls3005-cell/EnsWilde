@@ -5,11 +5,6 @@
 //  Use this file to import your target's public headers that you would like to expose to Swift.
 //
 
-//
-//  EnsWilde-Bridging-Header.h
-//  EnsWilde
-//
-
 @import UIKit;
 #import "idevice.h"
 #import "applist.h"
@@ -19,6 +14,9 @@
 // --- AIRLIFT & GRAPPA ---
 #import "airlift.h"
 #import "GrappaHelper.h"
+
+// --- HOTD0G ---
+#import "Hotd0gShim.h"
 
 long FindCacheDataOffset(const char *mgKey);
 
