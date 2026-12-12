@@ -1,55 +1,53 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import ZIPFoundation
-import AirliftFFI
 
 struct PasscodeThemeView: View {
     @ObservedObject private var localizationManager = LocalizationManager.shared
     @ObservedObject var themeStore: PasscodeThemeStore
     @StateObject private var viewModel: PasscodeThemeViewModel
     @AppStorage("ShowApplyTab") private var showApplyTab: Bool = false
-    
+
     @State private var showImportSheet = false
     @State private var showDefaultImportSheet = false
     @State private var showErrorAlert = false
     @State private var errorMessage = ""
     @State private var showSavedAlert = false
-    
+
     @State private var showResetAlert = false
     @State private var isResetting = false
-    
+
     init(themeStore: PasscodeThemeStore) {
         self.themeStore = themeStore
         self._viewModel = StateObject(wrappedValue: PasscodeThemeViewModel(store: themeStore))
     }
-    
+
     var body: some View {
         Form {
             Section(header: Text(L("passcode_theme_manager"))) {
                 Toggle(L("passcode_enable_theme"), isOn: $themeStore.passcodeThemeEnabled)
             }
-            
+
             Section(header: Text(L("global_settings"))) {
                 Picker(L("passcode_language_method"), selection: $themeStore.globalCustomPrefixRaw) {
                     ForEach(PasscodeTheme.PrefixLanguage.allCases, id: \.self) { prefix in
                         Text(prefix.displayName).tag(prefix.rawValue)
                     }
                 }
-                
+
                 Picker(L("passcode_telephony_version"), selection: $themeStore.globalTelephonyVersionRaw) {
                     ForEach(PasscodeTheme.TelephonyVersion.allCases, id: \.self) { version in
                         Text(version.displayName).tag(version.rawValue)
                     }
                 }
 
-                // Picker Bold Mode
                 Picker("Bold Text Mode", selection: $themeStore.globalBoldModeRaw) {
                     ForEach(PasscodeTheme.BoldMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode.rawValue)
                     }
                 }
             }
-            
+
             Section(header: Text(L("section_theme_library"))) {
                 if themeStore.themes.isEmpty {
                     VStack(spacing: 12) {
@@ -70,30 +68,35 @@ struct PasscodeThemeView: View {
                     }
                 }
             }
-            
+
             Section(header: Text(L("section_import_theme"))) {
                 Button(L("passcode_import_file")) {
                     showImportSheet = true
                 }
-                
+
                 Button(L("passcode_import_default_zip")) {
                     showDefaultImportSheet = true
                 }
             }
-            
+
             Section {
                 Button { showApplyTab = true; showSavedAlert = true } label: {
-                    HStack { Image(systemName: "square.and.arrow.down"); Text("Save Changes").font(.headline) }.frame(maxWidth: .infinity).padding(.vertical, 4)
+                    HStack { Image(systemName: "square.and.arrow.down"); Text("Save Changes").font(.headline) }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                 }.disabled(!themeStore.passcodeThemeEnabled)
-                
+
                 Button(role: .destructive) {
                     showResetAlert = true
                 } label: {
                     if isResetting {
                         HStack { ProgressView(); Text("Đang khởi động lại máy...").font(.headline) }
-                            .frame(maxWidth: .infinity).padding(.vertical, 4)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
                     } else {
-                        HStack { Image(systemName: "trash"); Text("Reset Theme & Reboot").font(.headline) }.frame(maxWidth: .infinity).padding(.vertical, 4)
+                        HStack { Image(systemName: "trash"); Text("Reset Theme & Reboot").font(.headline) }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
                     }
                 }.disabled(isResetting)
             }
@@ -126,7 +129,7 @@ struct PasscodeThemeView: View {
             Text("Máy sẽ tự khởi động lại để khởi tạo lại theme. Bạn chắc chứ?")
         }
     }
-    
+
     private func performFullReset() async {
         isResetting = true
         defer { isResetting = false }
