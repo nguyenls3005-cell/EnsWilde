@@ -182,7 +182,12 @@ func scanOneWalletCardIDSafe(timeout: TimeInterval = 60) async throws -> String 
     return try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                DisableCallRecordingSoundViewModel.ensureHotd0gConnected()
+                do {
+                    try DisableCallRecordingSoundViewModel.ensureHotd0gConnected()
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
 
                 let candidateDirs = [
                     "/var/mobile/Library/Passes/Cards",
@@ -196,7 +201,7 @@ func scanOneWalletCardIDSafe(timeout: TimeInterval = 60) async throws -> String 
                     }
 
                     for dir in candidateDirs {
-                        _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(dir)
+                        _ = Hotd0gBridge.grantAccess(for: dir, requireWrite: false)
                         if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) {
                             for entry in entries {
                                 if let found = extractWalletCardID(from: entry) {
