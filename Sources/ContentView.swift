@@ -95,6 +95,13 @@ struct ContentView: View {
                 isEnabled: themeStore.passcodeThemeEnabled
             )
             toolNavigationLink(
+                value: "ThemesUI",
+                title: "Themes Ui",
+                subtitle: "Xoá key Solarium trong Global.plist qua hotd0g",
+                icon: "paintbrush.pointed",
+                isEnabled: false
+            )
+            toolNavigationLink(
                 value: "AppleWallet",
                 title: L("tool_apple_wallet"),
                 subtitle: L("tool_apple_wallet_desc"),
@@ -123,8 +130,9 @@ struct ContentView: View {
         if route == "MobileGestalt" { MobileGestaltView(toolStore: toolStore) }
         else if route == "ManualCacheEditor" { ManualCacheExtraEditorView(store: GestaltStore.shared) }
         else if route == "ConfigTweaks" { ConfigView(toolStore: toolStore) }
-        else if route == "AppleWallet" { AppleWalletView(walletStore: walletStore) }
         else if route == "PasscodeTheme" { PasscodeThemeView(themeStore: themeStore) }
+        else if route == "ThemesUI" { ThemesUIView() }
+        else if route == "AppleWallet" { AppleWalletView(walletStore: walletStore) }
         else if route == "DisableCallRecordingSound" { DisableCallRecordingSoundView() }
         else if route == "zPatchCustom" {
             zPatchCustomView(onNavigateToApply: {
