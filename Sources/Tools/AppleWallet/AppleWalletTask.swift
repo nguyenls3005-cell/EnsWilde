@@ -3,7 +3,7 @@ import Foundation
 enum AppleWalletTask {
     private static func hotd0gConnectStatus() -> Int32 {
         let raw = hd_connect()
-        if let dict = raw as? [String: Any] {
+        if let dict = raw as? [AnyHashable: Any] {
             if let ok = dict["ok"] as? Bool { return ok ? 0 : -1 }
             if let code = dict["code"] as? Int32 { return code }
             if let code = dict["code"] as? Int { return Int32(code) }
@@ -17,10 +17,10 @@ enum AppleWalletTask {
     }
 
     private static func hotd0gReadData(path: String) -> Data? {
-        let raw = hd_read(path)
+        let raw = hd_read(path as NSString, 0, UInt64.max)
         if let data = raw as? Data { return data }
         if let nsData = raw as? NSData { return Data(referencing: nsData) }
-        if let dict = raw as? [String: Any] {
+        if let dict = raw as? [AnyHashable: Any] {
             if let data = dict["data"] as? Data { return data }
             if let nsData = dict["data"] as? NSData { return Data(referencing: nsData) }
             if let base64 = dict["data"] as? String { return Data(base64Encoded: base64) }
