@@ -38,12 +38,14 @@ struct AppleWalletCard: Identifiable, Codable, Equatable {
     @discardableResult
     func ensureCardFolder() -> Bool {
         let fm = FileManager.default
-        if fm.fileExists(atPath: cardFolderURL.path) { return true }
+        if fm.fileExists(atPath: cardFolderURL.path) {
+            return true
+        }
         do {
             try fm.createDirectory(at: cardFolderURL, withIntermediateDirectories: true)
             return true
         } catch {
-            print("Failed to create card folder: \(error)")
+            print("Failed to create card folder (\(id)): \(error)")
             return false
         }
     }
@@ -54,7 +56,9 @@ struct AppleWalletCard: Identifiable, Codable, Equatable {
         for imageName in defaultImages {
             let destURL = cardFolderURL.appendingPathComponent(imageName)
             guard !fm.fileExists(atPath: destURL.path),
-                  let imageData = Self.loadResourceImage(named: imageName) else { continue }
+                  let imageData = Self.loadResourceImage(named: imageName) else {
+                continue
+            }
             try? imageData.write(to: destURL, options: .atomic)
         }
     }
@@ -137,7 +141,9 @@ struct AppleWalletCard: Identifiable, Codable, Equatable {
         guard let updatedData = try? JSONSerialization.data(
             withJSONObject: json,
             options: [.prettyPrinted, .sortedKeys]
-        ) else { return }
+        ) else {
+            return
+        }
         savePassJSON(updatedData)
     }
 
