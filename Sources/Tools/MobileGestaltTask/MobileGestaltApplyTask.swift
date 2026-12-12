@@ -3,11 +3,10 @@ import UIKit
 import Darwin
 import CryptoKit
 
-enum MGOperationError: LocalizedError {
+enum MGWorseQueryError: LocalizedError {
     case missingCacheFile
     case parseFailed
-    case permissionOrSigningDenied(path: String, errnoValue: Int32, detail: String)
-    case xpcNotReplying(detail: String)
+    case worseQueryDenied(path: String, errnoValue: Int32, detail: String)
     case writeFailed(path: String, written: Int, expected: Int, errnoValue: Int32?)
     case verifyFailed(detail: String)
 
@@ -16,12 +15,10 @@ enum MGOperationError: LocalizedError {
         case .missingCacheFile:
             return "Không tìm thấy file MobileGestalt trên thiết bị."
         case .parseFailed:
-            return "Không thể đọc hoặc đóng gói dữ liệu Plist MobileGestalt."
-        case .permissionOrSigningDenied(let path, let err, let detail):
+            return "Không thể phân tích hoặc đóng gói dữ liệu Plist MobileGestalt."
+        case .worseQueryDenied(let path, let err, let detail):
             let errText = err > 0 ? "errno \(err) (\(String(cString: strerror(err))))" : detail
-            return "Chứng chỉ ký thiếu quyền (entitlements) hoặc ký sai / Sandbox từ chối quyền ghi tại \(path) [\(errText)]."
-        case .xpcNotReplying(let detail):
-            return "hotd0g XPC không phản hồi (\(detail)). Hãy kiểm tra trạng thái hotd0g hoặc ký lại IPA đúng quyền."
+            return "Worse Query từ chối quyền ghi tại \(path) [\(errText)]. Kiểm tra lại chứng chỉ/entitlements hoặc quyền truy cập sandbox."
         case .writeFailed(let path, let written, let expected, let err):
             if let err, err > 0 {
                 return "Ghi \(path) thất bại (\(written)/\(expected) bytes) — errno \(err): \(String(cString: strerror(err)))."
@@ -43,84 +40,77 @@ enum MobileGestaltApplyTask {
         }
     }
 
-    private static func classifyOpenError(path: String, errNo: Int32, xpcFailed: Bool) -> Error {
-        if xpcFailed {
-            return MGOperationError.xpcNotReplying(detail: "không cấp được quyền ghi cho \(path)")
+    @discardableResult
+    private static func grantViaWorseQuery(path: String, requireWrite: Bool) -> Bool {
+        installWQGrantCallbackIfNeeded()
+        let std = (path as NSString).standardizingPath
+        let parent = (std as NSString).deletingLastPathComponent
+
+        if !parent.isEmpty && parent != "/" {
+            let (okParent, _, _) = wq.grantAccess(path: parent, requireWrite: requireWrite, allowFsgetpathFallback: true)
+            if !okParent && requireWrite {
+                let (pFd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
+                    targetFile: parent,
+                    requireWrite: true,
+                    allowRecursiveWq: true
+                )
+                if pFd >= 0 { Darwin.close(Int32(truncatingIfNeeded: pFd)) }
+            }
         }
-        if errNo == EPERM || errNo == EACCES || errNo == EROFS {
-            return MGOperationError.permissionOrSigningDenied(
-                path: path,
-                errnoValue: errNo,
-                detail: "kernel/sandbox từ chối quyền ghi"
+
+        let (okTarget, _, _) = wq.grantAccess(path: std, requireWrite: requireWrite, allowFsgetpathFallback: true)
+        if okTarget {
+            return true
+        }
+
+        if requireWrite {
+            let (fd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
+                targetFile: std,
+                requireWrite: true,
+                allowRecursiveWq: true
             )
+            if fd >= 0 {
+                Darwin.close(Int32(truncatingIfNeeded: fd))
+                return true
+            }
         }
-        return NSError(
-            domain: "MG",
-            code: Int(errNo),
-            userInfo: [
-                NSLocalizedDescriptionKey: "Không thể mở file \(path) để ghi (errno \(errNo): \(String(cString: strerror(errNo)))). Có thể chứng chỉ thiếu quyền hoặc ký sai."
-            ]
-        )
+
+        return false
     }
 
     private static func ensureAccess(includeTargetFile: Bool = true) throws {
         let targetURL = MGURL.fsGestaltURL
         let dir = targetURL.deletingLastPathComponent().path
-        var xpcNoReply = false
 
-        let conn = hd_connect()
-        if let errStr = conn?["error"] as? String,
-           errStr.localizedCaseInsensitiveContains("did not reply") ||
-           errStr.localizedCaseInsensitiveContains("no reply") {
-            xpcNoReply = true
-        }
-
-        if !wq.hasActiveAccess(path: dir) {
-            let (okDir, _, _) = wq.grantAccess(path: dir, requireWrite: true, allowFsgetpathFallback: true)
-            if !okDir {
-                _ = wq.grantAccess(path: dir)
-            }
-        }
-
+        let dirGranted = grantViaWorseQuery(path: dir, requireWrite: true) || wq.hasActiveAccess(path: dir)
         if includeTargetFile {
-            _ = wq.grantAccess(path: targetURL.path, requireWrite: true, allowFsgetpathFallback: true)
-            let dirGrant = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(dir)
-            let fileGrant = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(targetURL.path)
-            if !dirGrant && !fileGrant && xpcNoReply {
-                throw MGOperationError.xpcNotReplying(detail: "harness control did not reply")
+            let fileGranted = grantViaWorseQuery(path: targetURL.path, requireWrite: true)
+            if !dirGranted && !fileGranted && !FileManager.default.isReadableFile(atPath: targetURL.path) {
+                throw MGWorseQueryError.worseQueryDenied(
+                    path: targetURL.path,
+                    errnoValue: EACCES,
+                    detail: "không xin được quyền qua Worse Query"
+                )
             }
+        } else if !dirGranted && !FileManager.default.isReadableFile(atPath: dir) {
+            throw MGWorseQueryError.worseQueryDenied(
+                path: dir,
+                errnoValue: EACCES,
+                detail: "không xin được quyền thư mục qua Worse Query"
+            )
         }
     }
 
     private static func openWritableMGFileDescriptor(at path: String, createIfMissing: Bool = false) -> (fd: Int32, errnoValue: Int32) {
         let stdPath = (path as NSString).standardizingPath
-        let parentDir = (stdPath as NSString).deletingLastPathComponent
-
-        _ = wq.grantAccess(path: parentDir, requireWrite: true, allowFsgetpathFallback: true)
-        _ = wq.grantAccess(path: stdPath, requireWrite: true, allowFsgetpathFallback: true)
-        _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(parentDir)
-        _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(stdPath)
+        _ = grantViaWorseQuery(path: stdPath, requireWrite: true)
 
         let flags: Int32 = createIfMissing ? (O_RDWR | O_CREAT) : O_RDWR
         let mode: mode_t = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH
 
-        var fd = createIfMissing ? Darwin.open(stdPath, flags, mode) : Darwin.open(stdPath, flags)
-        if fd >= 0 {
-            return (fd, 0)
-        }
-
-        let (fsFd, _) = NativeWorseQuery.shared.grantViaFsgetpath(
-            targetFile: stdPath,
-            requireWrite: true,
-            allowRecursiveWq: true
-        )
-        if fsFd >= 0 {
-            Darwin.close(Int32(truncatingIfNeeded: fsFd))
-        }
-
-        fd = createIfMissing ? Darwin.open(stdPath, flags, mode) : Darwin.open(stdPath, flags)
-        let finalErr: Int32 = fd >= 0 ? 0 : errno
-        return (fd, finalErr)
+        let fd = createIfMissing ? Darwin.open(stdPath, flags, mode) : Darwin.open(stdPath, flags)
+        let errNo: Int32 = fd >= 0 ? 0 : errno
+        return (fd, errNo)
     }
 
     private static func sha256Hex(_ data: Data) -> String {
@@ -132,7 +122,7 @@ enum MobileGestaltApplyTask {
         let digest = sha256Hex(data)
         let readback = try Data(contentsOf: url)
         guard readback == data, sha256Hex(readback) == digest else {
-            throw MGOperationError.verifyFailed(detail: "backup không khớp SHA-256")
+            throw MGWorseQueryError.verifyFailed(detail: "backup không khớp SHA-256")
         }
         if let shaURL {
             try Data(digest.utf8).write(to: shaURL, options: .atomic)
@@ -144,7 +134,7 @@ enum MobileGestaltApplyTask {
 
         let liveURL = MGURL.fsGestaltURL
         guard FileManager.default.fileExists(atPath: liveURL.path) else {
-            throw MGOperationError.missingCacheFile
+            throw MGWorseQueryError.missingCacheFile
         }
 
         await emitLog(L("mg_log_reading"), onLogUpdate: onLogUpdate)
@@ -153,7 +143,7 @@ enum MobileGestaltApplyTask {
             liveData = try Data(contentsOf: liveURL)
         } catch {
             let nsErr = error as NSError
-            throw MGOperationError.permissionOrSigningDenied(
+            throw MGWorseQueryError.worseQueryDenied(
                 path: liveURL.path,
                 errnoValue: Int32(nsErr.code),
                 detail: nsErr.localizedDescription
@@ -165,7 +155,7 @@ enum MobileGestaltApplyTask {
             options: [.mutableContainersAndLeaves],
             format: nil
         ) as? NSMutableDictionary else {
-            throw MGOperationError.parseFailed
+            throw MGWorseQueryError.parseFailed
         }
 
         try saveVerifiedBackup(data: liveData, to: MGURL.preApplyGestaltURL)
@@ -230,14 +220,18 @@ enum MobileGestaltApplyTask {
         candidateDict["CacheExtra"] = liveExtra
 
         guard PropertyListSerialization.propertyList(candidateDict, isValidFor: .binary) else {
-            throw MGOperationError.parseFailed
+            throw MGWorseQueryError.parseFailed
         }
         let finalData = try PropertyListSerialization.data(fromPropertyList: candidateDict, format: .binary, options: 0)
 
         await emitLog(L("mg_log_writing"), onLogUpdate: onLogUpdate)
         let opened = openWritableMGFileDescriptor(at: onDeviceMGPath, createIfMissing: false)
         guard opened.fd >= 0 else {
-            throw classifyOpenError(path: onDeviceMGPath, errNo: opened.errnoValue, xpcFailed: false)
+            throw MGWorseQueryError.worseQueryDenied(
+                path: onDeviceMGPath,
+                errnoValue: opened.errnoValue,
+                detail: "không mở được file để ghi qua Worse Query"
+            )
         }
         let fd = opened.fd
         defer { Darwin.close(fd) }
@@ -248,7 +242,7 @@ enum MobileGestaltApplyTask {
             return Darwin.pwrite(fd, base, finalData.count, 0)
         }
         guard written == finalData.count else {
-            throw MGOperationError.writeFailed(
+            throw MGWorseQueryError.writeFailed(
                 path: onDeviceMGPath,
                 written: written,
                 expected: finalData.count,
@@ -265,7 +259,7 @@ enum MobileGestaltApplyTask {
 
         let readback = try Data(contentsOf: liveURL)
         guard readback == finalData else {
-            throw MGOperationError.verifyFailed(detail: "dữ liệu đọc lại không khớp")
+            throw MGWorseQueryError.verifyFailed(detail: "dữ liệu đọc lại không khớp")
         }
 
         store.mgCurrentDict = NSMutableDictionary(dictionary: candidateDict)
@@ -289,13 +283,17 @@ enum MobileGestaltApplyTask {
                let expectedHash = String(data: shaData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !expectedHash.isEmpty,
                sha256Hex(savedData) != expectedHash {
-                throw MGOperationError.verifyFailed(detail: "SHA-256 file backup không khớp")
+                throw MGWorseQueryError.verifyFailed(detail: "SHA-256 file backup không khớp")
             }
 
             await emitLog(L("mg_log_writing"), onLogUpdate: onLogUpdate)
             let opened = openWritableMGFileDescriptor(at: onDeviceMGPath, createIfMissing: true)
             guard opened.fd >= 0 else {
-                throw classifyOpenError(path: onDeviceMGPath, errNo: opened.errnoValue, xpcFailed: false)
+                throw MGWorseQueryError.worseQueryDenied(
+                    path: onDeviceMGPath,
+                    errnoValue: opened.errnoValue,
+                    detail: "không mở được file để khôi phục qua Worse Query"
+                )
             }
             let fd = opened.fd
             defer { Darwin.close(fd) }
@@ -306,7 +304,7 @@ enum MobileGestaltApplyTask {
                 return Darwin.pwrite(fd, base, savedData.count, 0)
             }
             guard written == savedData.count else {
-                throw MGOperationError.writeFailed(
+                throw MGWorseQueryError.writeFailed(
                     path: onDeviceMGPath,
                     written: written,
                     expected: savedData.count,
@@ -323,7 +321,7 @@ enum MobileGestaltApplyTask {
 
             let readback = try Data(contentsOf: liveURL)
             guard readback == savedData else {
-                throw MGOperationError.verifyFailed(detail: "dữ liệu khôi phục đọc lại không khớp")
+                throw MGWorseQueryError.verifyFailed(detail: "dữ liệu khôi phục đọc lại không khớp")
             }
 
             if let dict = try? PropertyListSerialization.propertyList(
