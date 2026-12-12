@@ -6,7 +6,9 @@
 import SwiftUI
 import Combine
 import CoreFoundation
+import CommonCrypto
 import MachO
+import UIKit
 
 enum MGURL {
     static let fsGestaltURL = URL(fileURLWithPath: "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist")
@@ -142,7 +144,7 @@ enum MGKey {
     static let touchDelivery120Hz = "2OK50OGmkXM1ospsh766WQ"
     static let hearingAidEQ = "SMgTCc2v9AU2ziIHRX8qww"
     static let hearingAidLE = "RyXm3yMC4ejlFvwlEI509w"
-    static let hearingAidPowerRed = "u3c0R+31Df4SUTHrICQkTg"
+    static let hearingAidPowerRed = "u+c0R+31Df4SUTHrICQkTg"
     static let breathingDisturbances = "e0HV2blYUDBk/MsMEQACNA"
     static let usBloodOxygen = "E4vGMChwcVRKD8hMVxnRvg"
     static let workoutUltra = "fu+4kyf8VcMBtgbMyJlLtg"
