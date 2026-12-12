@@ -33,7 +33,7 @@ private enum CallRecHotd0gBridge {
     }
 
     private static func normalizedPrivate(_ path: String) -> String {
-        let std = (path as NSString).standardizingPath
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
         if std.hasPrefix("/var/") {
             return "/private" + std
         }
@@ -50,18 +50,17 @@ private enum CallRecHotd0gBridge {
     private static func trySingleGrant(for candidatePath: String) -> (ok: Bool, resolved: String, detail: String) {
         let grant: [String: Any]
         let resolvedKey: String
-        let nsCandidate = candidatePath as NSString
 
         if isMediaOrContainer(candidatePath) {
-            grant = asDict(hd_photos_grant(nsCandidate))
+            grant = asDict(hd_photos_grant(candidatePath))
             resolvedKey = "url"
         } else {
-            let fidRes = asDict(hd_fid_grant(nsCandidate))
+            let fidRes = asDict(hd_fid_grant(candidatePath))
             if fidRes["ok"] as? Bool == true {
                 grant = fidRes
                 resolvedKey = "resolved"
             } else {
-                let bmRes = asDict(hd_grant(nsCandidate))
+                let bmRes = asDict(hd_grant(candidatePath))
                 if bmRes["ok"] as? Bool == true {
                     grant = bmRes
                     resolvedKey = "resolvedPath"
@@ -124,7 +123,7 @@ private enum CallRecHotd0gBridge {
     }
 
     static func readData(at path: String) -> Data? {
-        let res = asDict(hd_read(path as NSString, 0, UInt64.max))
+        let res = asDict(hd_read(path, 0, UInt64.max))
         if res["ok"] as? Bool == true {
             if let data = res["data"] as? Data { return data }
             if let nsData = res["data"] as? NSData { return Data(referencing: nsData) }
@@ -135,14 +134,15 @@ private enum CallRecHotd0gBridge {
 
     static func writeData(_ data: Data, to path: String) throws {
         let fm = FileManager.default
-        let parent = (path as NSString).deletingLastPathComponent
-        if !fm.fileExists(atPath: parent) {
-            try? fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        let url = URL(fileURLWithPath: path)
+        let parent = url.deletingLastPathComponent()
+        if !fm.fileExists(atPath: parent.path) {
+            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
         }
-        if fm.fileExists(atPath: path) {
-            try? fm.removeItem(atPath: path)
+        if fm.fileExists(atPath: url.path) {
+            try? fm.removeItem(at: url)
         }
-        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        try data.write(to: url, options: .atomic)
     }
 }
 
@@ -175,9 +175,17 @@ class DisableCallRecordingSoundViewModel: ObservableObject {
 
         let fm = FileManager.default
         if !fm.fileExists(atPath: backupDir.path) {
-            try? fm.createDirectory(atPath: backupDir.path, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: backupDir.path, withIntermediateDirectories: true)
         }
         checkStatus()
+    }
+
+    func ensureHotd0gConnected() throws {
+        try CallRecHotd0gBridge.ensureConnected()
+    }
+
+    func apply() async {
+        await toggleMuteSound()
     }
 
     func checkStatus() {
@@ -199,11 +207,11 @@ class DisableCallRecordingSoundViewModel: ObservableObject {
         do {
             try CallRecHotd0gBridge.ensureConnected()
             let resolvedDir = try CallRecHotd0gBridge.grantAccess(for: targetDir)
-            let resolvedFile = (resolvedDir as NSString).appendingPathComponent(targetFileName)
+            let resolvedFile = URL(fileURLWithPath: resolvedDir).appendingPathComponent(targetFileName).path
 
             let fm = FileManager.default
             if !fm.fileExists(atPath: backupDir.path) {
-                try fm.createDirectory(atPath: backupDir.path, withIntermediateDirectories: true)
+                try fm.createDirectory(at: backupDir.path, withIntermediateDirectories: true)
             }
 
             if !fm.fileExists(atPath: backupFileURL.path),
@@ -234,7 +242,7 @@ class DisableCallRecordingSoundViewModel: ObservableObject {
         do {
             try CallRecHotd0gBridge.ensureConnected()
             let resolvedDir = try CallRecHotd0gBridge.grantAccess(for: targetDir)
-            let resolvedFile = (resolvedDir as NSString).appendingPathComponent(targetFileName)
+            let resolvedFile = URL(fileURLWithPath: resolvedDir).appendingPathComponent(targetFileName).path
 
             let fm = FileManager.default
             guard fm.fileExists(atPath: backupFileURL.path) else {
