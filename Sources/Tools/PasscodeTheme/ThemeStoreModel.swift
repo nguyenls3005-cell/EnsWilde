@@ -84,6 +84,10 @@ class ThemeStoreModel: ObservableObject {
     private static let defaultRepoName = "EnsWilde Repository"
     private let savedReposKey = "enswilde.themeStoreRepos.v4"
 
+    private static let legacyMarkers: [String] = [
+        "nugget", "serstars", "yangjiii", "yangjii", "ls nguyen", "lsnguyen"
+    ]
+
     private static let downloadSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
@@ -109,7 +113,7 @@ class ThemeStoreModel: ObservableObject {
 
         for item in remoteThemes {
             let key = item.normalizedCategoryKey
-            if !orderKeys.contains(key) {
+            if grouped[key] == nil {
                 orderKeys.append(key)
                 titleMap[key] = item.displayCategory
             }
@@ -122,23 +126,21 @@ class ThemeStoreModel: ObservableObject {
         }
     }
 
+    private nonisolated static func isLegacyRepo(_ repo: ThemeRepository) -> Bool {
+        let u = repo.url.lowercased()
+        let n = repo.name.lowercased()
+        return legacyMarkers.contains { marker in
+            u.contains(marker) || n.contains(marker)
+        }
+    }
+
     private func needsReset() -> Bool {
         if repositories.isEmpty { return true }
-        let hasDefault = repositories.contains { $0.url == Self.defaultRepoURL }
-        if !hasDefault { return true }
-        if let defRepo = repositories.first(where: { $0.url == Self.defaultRepoURL }),
-           defRepo.name != Self.defaultRepoName {
+        guard let defRepo = repositories.first(where: { $0.url == Self.defaultRepoURL }),
+              defRepo.name == Self.defaultRepoName else {
             return true
         }
-        let hasLegacy = repositories.contains { repo in
-            let u = repo.url.lowercased()
-            let n = repo.name.lowercased()
-            return u.contains("nugget") || u.contains("serstars") ||
-                   u.contains("yangjiii") || u.contains("yangjii") ||
-                   n.contains("nugget") || n.contains("yangjii") ||
-                   n.contains("ls nguyen") || n.contains("lsnguyen")
-        }
-        return hasLegacy
+        return repositories.contains { Self.isLegacyRepo($0) }
     }
 
     private func loadSavedRepos() {
@@ -159,13 +161,9 @@ class ThemeStoreModel: ObservableObject {
         defer { isLoading = false }
 
         var kept: [ThemeRepository] = []
+        kept.reserveCapacity(repositories.count)
         for r in repositories {
-            let u = r.url.lowercased()
-            let n = r.name.lowercased()
-            if u.contains("nugget") || u.contains("serstars") ||
-               u.contains("yangjiii") || u.contains("yangjii") ||
-               n.contains("nugget") || n.contains("yangjii") ||
-               n.contains("ls nguyen") || n.contains("lsnguyen") { continue }
+            if Self.isLegacyRepo(r) { continue }
             if r.url == Self.defaultRepoURL { continue }
             kept.append(r)
         }
@@ -185,7 +183,7 @@ class ThemeStoreModel: ObservableObject {
         guard let url = URL(string: trimmed), url.scheme?.hasPrefix("http") == true else {
             throw ThemeStoreError.invalidURL
         }
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let (data, _) = try await Self.downloadSession.data(from: url)
 
         if let json = try? JSONSerialization.jsonObject(with: data) {
             if let array = json as? [[String: Any]],
@@ -205,7 +203,7 @@ class ThemeStoreModel: ObservableObject {
 
     private func flattenIndex(urlString: String, parentIndex: String) async throws {
         guard let url = URL(string: urlString) else { throw ThemeStoreError.invalidURL }
-        let (data, _) = try await URLSession.shared.data(from: url)
+        let (data, _) = try await Self.downloadSession.data(from: url)
         guard let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             throw ThemeStoreError.invalidJSON
         }
@@ -230,23 +228,24 @@ class ThemeStoreModel: ObservableObject {
             return results
         }
 
-        var newRepos: [ThemeRepository] = []
-        newRepos.reserveCapacity(entries.count)
+        var existingURLs = Set(repositories.map { $0.url })
+        var didAppend = false
         for (idx, e) in entries.enumerated() {
             let finalName = (e.themes == Self.defaultRepoURL) ? Self.defaultRepoName : e.name
-            newRepos.append(ThemeRepository(url: e.themes, name: finalName, iconURL: icons[idx], parentIndex: parentIndex))
-        }
-        for repo in newRepos {
-            if !repositories.contains(where: { $0.url == repo.url }) {
+            let repo = ThemeRepository(url: e.themes, name: finalName, iconURL: icons[idx], parentIndex: parentIndex)
+            if existingURLs.insert(repo.url).inserted {
                 repositories.append(repo)
+                didAppend = true
             }
         }
-        saveRepos()
+        if didAppend {
+            saveRepos()
+        }
     }
 
     private nonisolated static func fetchIconFromSubRepo(themesURL: String, baseURL: String) async -> String? {
         guard let url = URL(string: themesURL) else { return nil }
-        guard let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+        guard let (data, _) = try? await downloadSession.data(from: url) else { return nil }
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
         if let dict = json as? [String: Any], let iconStr = dict["icon"] as? String {
             let clean = baseURL.hasSuffix("/") ? baseURL : baseURL + "/"
@@ -307,9 +306,10 @@ class ThemeStoreModel: ObservableObject {
 
         guard let url = repo.jsonURL else { isLoading = false; return }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
+            let (data, _) = try await Self.downloadSession.data(from: url)
             let baseURL = url.deletingLastPathComponent().absoluteString
-            if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let parsedJSON = try? JSONSerialization.jsonObject(with: data)
+            if let dict = parsedJSON as? [String: Any] {
                 repoDescription = (dict["description"] as? String)
                     ?? (dict["subtitle"] as? String)
                     ?? (dict["caption"] as? String)
@@ -323,7 +323,7 @@ class ThemeStoreModel: ObservableObject {
                     }
                 }
             }
-            remoteThemes = try parseThemes(from: data, baseURL: baseURL)
+            remoteThemes = Self.parseThemes(fromJSONObject: parsedJSON, baseURL: baseURL)
         } catch {
             errorMessage = "Failed to load themes: \(error.localizedDescription)"
         }
@@ -338,8 +338,8 @@ class ThemeStoreModel: ObservableObject {
         errorMessage = nil
     }
 
-    private func parseThemes(from data: Data, baseURL: String) throws -> [RemoteTheme] {
-        guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+    private nonisolated static func parseThemes(fromJSONObject json: Any?, baseURL: String) -> [RemoteTheme] {
+        guard let json else { return [] }
         var arr: [[String: Any]] = []
         if let a = json as? [[String: Any]] { arr = a }
         else if let d = json as? [String: Any] {
@@ -424,7 +424,7 @@ class ThemeStoreModel: ObservableObject {
             } catch {
                 lastError = error
                 if attempt < 3 {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
             }
         }
@@ -480,32 +480,33 @@ class ThemeStoreModel: ObservableObject {
         let folder = newTheme.themeFolderURL
 
         let finalTheme = try await Task.detached(priority: .userInitiated) { () -> PasscodeTheme in
-            try? FileManager.default.removeItem(at: folder)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let fm = FileManager.default
+            try? fm.removeItem(at: folder)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
 
             let detected = ThemeStoreModel.detectSizeFromZIPStatic(at: sourceURL)
 
             do {
-                try FileManager.default.unzipItem(at: sourceURL, to: folder)
+                try fm.unzipItem(at: sourceURL, to: folder)
             } catch {
-                try? FileManager.default.removeItem(at: folder)
+                try? fm.removeItem(at: folder)
                 throw ThemeStoreError.unzipFailed
             }
 
             do {
                 try PasscodeThemeViewModel.extractImagesRecursively(themeFolder: folder)
             } catch {
-                try? FileManager.default.removeItem(at: folder)
+                try? fm.removeItem(at: folder)
                 throw ThemeStoreError.unzipFailed
             }
 
-            let hasImages = (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?
+            let hasImages = (try? fm.contentsOfDirectory(atPath: folder.path))?
                 .contains { f in
                     let ext = (f as NSString).pathExtension.lowercased()
                     return ext == "png" || ext == "jpg" || ext == "jpeg"
                 } ?? false
             guard hasImages else {
-                try? FileManager.default.removeItem(at: folder)
+                try? fm.removeItem(at: folder)
                 throw NSError(domain: "ThemeStore", code: -3,
                               userInfo: [NSLocalizedDescriptionKey: "Theme không có ảnh nào sau khi giải nén."])
             }
