@@ -17,7 +17,7 @@ enum AppleWalletTask {
     }
 
     private static func hotd0gReadData(path: String) -> Data? {
-        let raw = hd_read(path as NSString, 0, UInt64.max)
+        let raw = hd_read(path, 0, UInt64.max)
         if let data = raw as? Data { return data }
         if let nsData = raw as? NSData { return Data(referencing: nsData) }
         if let dict = raw as? [AnyHashable: Any] {
@@ -29,6 +29,14 @@ enum AppleWalletTask {
             return Data(base64Encoded: str) ?? str.data(using: .utf8)
         }
         return nil
+    }
+
+    static func run(
+        cards: [AppleWalletCard] = [],
+        appleWalletEnabled: Bool = true,
+        log: @escaping (String) -> Void = { _ in }
+    ) async throws {
+        try await installCards(cards: cards, appleWalletEnabled: appleWalletEnabled, log: log)
     }
 
     static func installCards(
