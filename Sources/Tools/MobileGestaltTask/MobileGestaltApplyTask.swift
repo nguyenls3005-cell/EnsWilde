@@ -206,76 +206,19 @@ enum MobileGestaltApplyTask {
     static func restoreGestalt(onLogUpdate: @escaping (String) -> Void) async throws {
         try ensureAccess()
 
-        let liveURL = MGURL.fsGestaltURL
-        if FileManager.default.fileExists(atPath: MGURL.savedGestaltURL.path) {
-            await emitStep(L("mg_log_reading"), onLogUpdate: onLogUpdate)
-            let savedData = try Data(contentsOf: MGURL.savedGestaltURL)
-            if let shaData = try? Data(contentsOf: MGURL.savedGestaltSHA256URL),
-               let expectedHash = String(data: shaData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !expectedHash.isEmpty {
-                guard sha256Hex(savedData) == expectedHash else {
-                    let msg = L("mg_verify_failed")
-                    await MainActor.run { GLOBAL_LOG.error(msg) }
-                    throw NSError(domain: "MG", code: -30, userInfo: [NSLocalizedDescriptionKey: msg])
-                }
-            }
+        await emitStep("Đang xoá trắng MobileGestalt để tự khởi tạo lại khi respring...", onLogUpdate: onLogUpdate)
 
-            await emitStep(L("mg_log_writing"), onLogUpdate: onLogUpdate)
-            let fd = open(onDeviceMGPath, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
-            guard fd >= 0 else {
-                let msg = L("mg_err_open_failed")
-                await MainActor.run { GLOBAL_LOG.error(msg) }
-                throw NSError(domain: "MG", code: -31, userInfo: [NSLocalizedDescriptionKey: msg])
-            }
-            defer { close(fd) }
-
-            let oldSize = lseek(fd, 0, SEEK_END)
-            let written = savedData.withUnsafeBytes { ptr -> Int in
-                guard let base = ptr.baseAddress else { return -1 }
-                return pwrite(fd, base, savedData.count, 0)
-            }
-            guard written == savedData.count else {
-                let msg = String(format: L("mg_err_pwrite_failed"), written, savedData.count)
-                await MainActor.run { GLOBAL_LOG.error(msg) }
-                throw NSError(domain: "MG", code: -32, userInfo: [NSLocalizedDescriptionKey: msg])
-            }
-            if oldSize > off_t(savedData.count) {
-                ftruncate(fd, off_t(savedData.count))
-            }
-            if fcntl(fd, F_FULLFSYNC) == -1 {
-                fsync(fd)
-            }
-
-            let readback = try Data(contentsOf: liveURL)
-            guard readback == savedData else {
-                let msg = L("mg_verify_failed")
-                await MainActor.run { GLOBAL_LOG.error(msg) }
-                throw NSError(domain: "MG", code: -33, userInfo: [NSLocalizedDescriptionKey: msg])
-            }
-
-            if let dict = try? PropertyListSerialization.propertyList(
-                from: savedData,
-                options: [.mutableContainersAndLeaves],
-                format: nil
-            ) as? NSMutableDictionary {
-                GestaltStore.shared.mgCurrentDict = dict
-            }
-
+        let res = mgExecuteCleanCacheRebuild(alsoResetConfigAndKeypad: false)
+        switch res {
+        case .success:
             let doneMsg = L("mg_log_restored")
             await MainActor.run {
                 GLOBAL_LOG.success(doneMsg)
                 onLogUpdate(doneMsg)
             }
-            return
-        }
-
-        if FileManager.default.fileExists(atPath: onDeviceMGPath) {
-            try FileManager.default.removeItem(atPath: onDeviceMGPath)
-            let doneMsg = L("mg_log_restored")
-            await MainActor.run {
-                GLOBAL_LOG.success(doneMsg)
-                onLogUpdate(doneMsg)
-            }
+        case .failure(let err):
+            await MainActor.run { GLOBAL_LOG.error(err.localizedDescription) }
+            throw err
         }
     }
 }
