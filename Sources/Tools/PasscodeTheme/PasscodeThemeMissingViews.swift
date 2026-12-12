@@ -38,6 +38,17 @@ struct PasscodeFileImporterView: UIViewControllerRepresentable {
     }
 }
 
+private func stagePickedPasscodeFile(_ url: URL) -> URL {
+    let accessing = url.startAccessingSecurityScopedResource()
+    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+    let fm = FileManager.default
+    let tempURL = fm.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
+    try? fm.removeItem(at: tempURL)
+    try? fm.copyItem(at: url, to: tempURL)
+    return tempURL
+}
+
 // MARK: - Theme Row View
 struct ThemeRowView: View {
     let theme: PasscodeTheme
@@ -250,15 +261,8 @@ struct ImportThemeSheet: View {
                 }
             }
             .sheet(isPresented: $showFilePicker) {
-                // Dùng PasscodeFileImporterView đã đổi tên
                 PasscodeFileImporterView(isPresented: $showFilePicker, allowedTypes: [.item, .data, .zip]) { url in
-                    let accessing = url.startAccessingSecurityScopedResource()
-                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                    
-                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
-                    try? FileManager.default.removeItem(at: tempURL)
-                    try? FileManager.default.copyItem(at: url, to: tempURL)
-                    
+                    let tempURL = stagePickedPasscodeFile(url)
                     selectedFileURL = tempURL
                     if themeName.isEmpty {
                         themeName = url.deletingPathExtension().lastPathComponent
@@ -279,12 +283,10 @@ struct ImportThemeSheet: View {
         Task {
             do {
                 try await viewModel.importTheme(from: url, name: themeName)
-                await MainActor.run { dismiss() }
+                dismiss()
             } catch {
-                await MainActor.run {
-                    errorMessage = error.localizedDescription
-                    isImporting = false
-                }
+                errorMessage = error.localizedDescription
+                isImporting = false
             }
         }
     }
@@ -339,15 +341,8 @@ struct ImportDefaultPasscodeSheet: View {
                 }
             }
             .sheet(isPresented: $showFilePicker) {
-                // Dùng PasscodeFileImporterView đã đổi tên
                 PasscodeFileImporterView(isPresented: $showFilePicker, allowedTypes: [.item, .data, .zip]) { url in
-                    let accessing = url.startAccessingSecurityScopedResource()
-                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                    
-                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
-                    try? FileManager.default.removeItem(at: tempURL)
-                    try? FileManager.default.copyItem(at: url, to: tempURL)
-                    
+                    let tempURL = stagePickedPasscodeFile(url)
                     selectedFileURL = tempURL
                     if themeName.isEmpty {
                         themeName = url.deletingPathExtension().lastPathComponent
@@ -399,12 +394,10 @@ struct ImportDefaultPasscodeSheet: View {
         Task {
             do {
                 try await viewModel.importDefaultPasscode(from: url, name: themeName, themeStore: themeStore)
-                await MainActor.run { dismiss() }
+                dismiss()
             } catch {
-                await MainActor.run {
-                    errorMessage = error.localizedDescription
-                    isImporting = false
-                }
+                errorMessage = error.localizedDescription
+                isImporting = false
             }
         }
     }
