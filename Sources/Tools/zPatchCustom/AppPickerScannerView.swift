@@ -128,20 +128,18 @@ private enum InstalledAppScanner {
             zPatchStore.shared.registerAppMeta(bundleID: cleanBID, appName: finalName, icon: nil)
         }
 
-        // 1. Đọc từ CSStoreEngine trước để có cả Bundle ID, tên app và Data Container
         for rec in CSStoreEngine.shared.allAppRecords() {
             let bid = sanitizeBundleID(rec.bundleID)
             guard isMainAppBundleID(bid) else { continue }
             let container = rec.dataContainerPath.isEmpty ? "" : CSStoreEngine.normalizeVarPath(rec.dataContainerPath)
             upsertApp(
                 bundleID: bid,
-                rawName: rec.displayName.isEmpty ? nil : rec.displayName,
+                rawName: nil,
                 appBundlePath: rec.appBundlePath,
                 containerPath: container
             )
         }
 
-        // 2. Quét trực tiếp các thư mục Bundle / Applications
         let roots = [
             "/private/var/containers/Bundle/Application",
             "/Applications",
@@ -378,7 +376,7 @@ private struct LazyAppIconView: View {
                 var loadedIcon: UIImage? = nil
                 let candidateBundle = !appBundlePath.isEmpty
                     ? appBundlePath
-                    : (CSStoreEngine.shared.record(forBundleID: bundleID)?.appBundlePath ?? wq_bundle_path_for_id(bundleID) ?? "")
+                    : (wq_bundle_path_for_id(bundleID) ?? "")
 
                 if !candidateBundle.isEmpty {
                     _ = wq.grantAccess(path: candidateBundle, requireWrite: false, allowFsgetpathFallback: true)
