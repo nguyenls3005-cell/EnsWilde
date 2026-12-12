@@ -55,6 +55,9 @@ enum LogLevel: Int {
 
 // MARK: - Bridge cấp quyền hotd0g cho Passcode Theme
 private enum PasscodeHotd0gBridge {
+    private static var loggerInstalled = false
+    private static var activeLogSink: ((String) -> Void)?
+
     private static func asDict(_ raw: Any?) -> [String: Any] {
         guard let dict = raw as? [AnyHashable: Any] else { return [:] }
         var out: [String: Any] = [:]
@@ -62,6 +65,21 @@ private enum PasscodeHotd0gBridge {
             if let key = k as? String { out[key] = v }
         }
         return out
+    }
+
+    static func installLogger(_ sink: ((String) -> Void)?) {
+        activeLogSink = sink
+        guard !loggerInstalled else { return }
+        loggerInstalled = true
+        hd_set_logger { line in
+            let text = (line ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            if let cb = activeLogSink {
+                DispatchQueue.main.async {
+                    cb("  [hotd0g] \(text)")
+                }
+            }
+        }
     }
 
     static func ensureConnected() throws {
@@ -78,42 +96,103 @@ private enum PasscodeHotd0gBridge {
         }
     }
 
-    @discardableResult
-    static func grantAccess(for targetPath: String) throws -> String {
-        try ensureConnected()
+    private static func normalizedPrivate(_ path: String) -> String {
+        let std = (path as NSString).standardizingPath
+        if std.hasPrefix("/var/") {
+            return "/private" + std
+        }
+        return std
+    }
 
-        let canonical = (targetPath as NSString).standardizingPath
-        let isMediaOrContainer =
-            canonical == "/private/var/mobile/Media" ||
-            canonical.hasPrefix("/private/var/mobile/Media/") ||
-            canonical == "/var/mobile/Media" ||
-            canonical.hasPrefix("/var/mobile/Media/") ||
-            canonical.hasPrefix("/private/var/mobile/Containers/") ||
-            canonical.hasPrefix("/var/mobile/Containers/")
+    private static func isMediaOrContainer(_ path: String) -> Bool {
+        let priv = normalizedPrivate(path)
+        return priv == "/private/var/mobile/Media" ||
+               priv.hasPrefix("/private/var/mobile/Media/") ||
+               priv.hasPrefix("/private/var/mobile/Containers/")
+    }
 
+    private static func trySingleGrant(for candidatePath: String) -> (ok: Bool, resolved: String, tokenClass: String, detail: String) {
         let grant: [String: Any]
         let resolvedKey: String
-        if isMediaOrContainer {
-            grant = asDict(hd_photos_grant(canonical))
+
+        if isMediaOrContainer(candidatePath) {
+            grant = asDict(hd_photos_grant(candidatePath))
             resolvedKey = "url"
         } else {
-            grant = asDict(hd_fid_grant(canonical))
-            resolvedKey = "resolved"
+            let fidRes = asDict(hd_fid_grant(candidatePath))
+            if fidRes["ok"] as? Bool == true {
+                grant = fidRes
+                resolvedKey = "resolved"
+            } else {
+                let bmRes = asDict(hd_grant(candidatePath))
+                if bmRes["ok"] as? Bool == true {
+                    grant = bmRes
+                    resolvedKey = "resolvedPath"
+                } else {
+                    let fidErr = (fidRes["error"] as? String) ?? (fidRes["detail"] as? String) ?? "fid grant failed"
+                    let bmErr = (bmRes["error"] as? String) ?? (bmRes["detail"] as? String) ?? "bookmark grant failed"
+                    let tClass = (fidRes["tokenClass"] as? String) ?? (bmRes["tokenClass"] as? String) ?? "none"
+                    return (false, candidatePath, tClass, "fid: \(fidErr) | bm: \(bmErr)")
+                }
+            }
         }
 
-        guard grant["ok"] as? Bool == true else {
-            let detail = (grant["error"] as? String)
-                ?? (grant["detail"] as? String)
-                ?? "grant thất bại"
-            throw NSError(
-                domain: "Hotd0g",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "Cấp quyền qua hotd0g thất bại (\(canonical)): \(detail)"]
-            )
+        let ok = grant["ok"] as? Bool == true
+        let rawResolved = (grant[resolvedKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolved = rawResolved.isEmpty ? candidatePath : rawResolved
+        let tokenClass = (grant["tokenClass"] as? String) ?? "unknown"
+        let detail = (grant["error"] as? String) ?? (grant["detail"] as? String) ?? ""
+        return (ok, resolved, tokenClass, detail)
+    }
+
+    /// Xin quyền lần lượt từ thư mục cha tới thư mục đích để mở đường dẫn Caches/TelephonyUI-*
+    @discardableResult
+    static func grantAccess(for targetPath: String, onLogUpdate: ((String) -> Void)? = nil) throws -> String {
+        try ensureConnected()
+
+        let privTarget = normalizedPrivate(targetPath)
+        let chain: [String] = [
+            "/private/var/mobile/Library",
+            "/private/var/mobile/Library/Caches",
+            privTarget
+        ]
+
+        var bestResolved = privTarget
+        var lastFailureDetail = ""
+
+        for stepPath in chain {
+            var stepGranted = false
+            for variant in [stepPath, stepPath.replacingOccurrences(of: "/private/var/", with: "/var/")] {
+                let res = trySingleGrant(for: variant)
+                if res.ok {
+                    stepGranted = true
+                    bestResolved = res.resolved
+                    if res.tokenClass == "read" {
+                        onLogUpdate?("  ⚠️ Token tại \(variant) chỉ là 'read' (có thể không ghi được file mới)")
+                    }
+                    break
+                } else {
+                    lastFailureDetail = res.detail
+                }
+            }
+            if !stepGranted && stepPath == privTarget {
+                // Nếu đã mở được thư mục cha Caches, thử tự tạo thư mục đích nếu chưa tồn tại
+                let fm = FileManager.default
+                if !fm.fileExists(atPath: privTarget) {
+                    try? fm.createDirectory(atPath: privTarget, withIntermediateDirectories: true)
+                }
+                if fm.fileExists(atPath: privTarget) {
+                    return privTarget
+                }
+                throw NSError(
+                    domain: "Hotd0g",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Cấp quyền qua hotd0g thất bại (\(privTarget)): \(lastFailureDetail)"]
+                )
+            }
         }
 
-        let resolved = (grant[resolvedKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (resolved?.isEmpty == false) ? resolved! : canonical
+        return bestResolved
     }
 
     static func verifyFileExists(at remotePath: String) -> Bool {
@@ -506,7 +585,7 @@ class PasscodeThemeViewModel: ObservableObject {
         onLogUpdate: @escaping (String) -> Void
     ) throws {
         let fm = FileManager.default
-        let resolvedTargetDir = try PasscodeHotd0gBridge.grantAccess(for: targetDir)
+        let resolvedTargetDir = try PasscodeHotd0gBridge.grantAccess(for: targetDir, onLogUpdate: onLogUpdate)
 
         if fm.fileExists(atPath: resolvedTargetDir) {
             try? fm.removeItem(atPath: resolvedTargetDir)
@@ -566,7 +645,7 @@ class PasscodeThemeViewModel: ObservableObject {
 
                 guard shouldVerify else { return }
 
-                let resolvedDir = (try? PasscodeHotd0gBridge.grantAccess(for: targetPath)) ?? targetPath
+                let resolvedDir = (try? PasscodeHotd0gBridge.grantAccess(for: targetPath, onLogUpdate: nil)) ?? targetPath
                 let samplePath = (resolvedDir as NSString).appendingPathComponent(sampleFile)
                 let ok = PasscodeHotd0gBridge.verifyFileExists(at: samplePath)
                 if ok { return }
@@ -606,6 +685,8 @@ class PasscodeThemeViewModel: ObservableObject {
             if activeTaskID == myID { activeTaskID = nil }
             isProcessing = false
         }
+
+        PasscodeHotd0gBridge.installLogger(onLogUpdate)
 
         let startTime = Date()
         let language = self.store.globalCustomPrefix
@@ -701,6 +782,8 @@ class PasscodeThemeViewModel: ObservableObject {
             isProcessing = false
         }
 
+        PasscodeHotd0gBridge.installLogger(onLogUpdate)
+
         let telephony = self.store.globalTelephonyVersion
         var seen = Set<String>()
         let versions = telephony.targetFolders.filter { seen.insert($0).inserted }
@@ -709,7 +792,7 @@ class PasscodeThemeViewModel: ObservableObject {
         try PasscodeHotd0gBridge.ensureConnected()
         let fm = FileManager.default
         for dir in cacheDirs {
-            let resolved = try PasscodeHotd0gBridge.grantAccess(for: dir)
+            let resolved = try PasscodeHotd0gBridge.grantAccess(for: dir, onLogUpdate: onLogUpdate)
             if fm.fileExists(atPath: resolved) {
                 try? fm.removeItem(atPath: resolved)
             }
