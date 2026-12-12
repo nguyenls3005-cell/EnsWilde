@@ -75,7 +75,7 @@ struct AppleWalletCardDetailView: View {
         _enabled = State(initialValue: card.enabled)
         _primaryAccountSuffix = State(initialValue: card.getPrimaryAccountSuffix() ?? "")
         _hasPassJSON = State(initialValue: card.hasPassJSON)
-        
+
         let imgData = card.backgroundImageData ?? card.previewImageData
         _cardImage = State(initialValue: imgData.flatMap(UIImage.init(data:)))
     }
@@ -85,7 +85,7 @@ struct AppleWalletCardDetailView: View {
             Section(header: Text(L("section_card_information"))) {
                 TextField(L("wallet_card_name"), text: $cardName)
                 Text("ID: \(card.id)").font(.caption).foregroundStyle(.secondary)
-                
+
                 if hasPassJSON {
                     HStack {
                         Text(L("wallet_card_last4"))
@@ -95,7 +95,7 @@ struct AppleWalletCardDetailView: View {
                             .keyboardType(.numberPad)
                     }
                 }
-                
+
                 Toggle(L("enabled"), isOn: $enabled)
             }
 
@@ -159,7 +159,7 @@ struct AppleWalletCardDetailView: View {
     private func saveAll() {
         card.name = cardName
         card.enabled = enabled
-        
+
         if let cardImage {
             let data = cardImage.pngData()
             card.backgroundImageData = data
@@ -167,7 +167,7 @@ struct AppleWalletCardDetailView: View {
             card.frontFaceImageData = data
             card.placeHolderImageData = data
         }
-        
+
         if hasPassJSON {
             card.setPrimaryAccountSuffix(primaryAccountSuffix)
         }
