@@ -1,83 +1,85 @@
 import Foundation
 
 enum AppleWalletTask {
-    static func run(store: ToolStore, walletStore: AppleWalletStore, onLogUpdate: @escaping (String) -> Void) async throws {
-        let enabledCards = walletStore.enabledCards()
-        guard !enabledCards.isEmpty else { throw ToolTaskError.generic("No enabled wallet cards to apply") }
+    private static func hotd0gConnectStatus() -> Int32 {
+        let raw = hd_connect()
+        if let dict = raw as? [String: Any] {
+            if let ok = dict["ok"] as? Bool { return ok ? 0 : -1 }
+            if let code = dict["code"] as? Int32 { return code }
+            if let code = dict["code"] as? Int { return Int32(code) }
+        }
+        if let num = raw as? Int32 { return num }
+        if let num = raw as? Int { return Int32(num) }
+        if let num = raw as? NSNumber { return num.int32Value }
+        return 0
+    }
 
-        onLogUpdate("Đang kết nối hotd0g...")
-        DisableCallRecordingSoundViewModel.ensureHotd0gConnected(onLog: onLogUpdate)
+    private static func hotd0gReadData(path: String) -> Data? {
+        let raw = hd_read(path)
+        if let data = raw as? Data { return data }
+        if let nsData = raw as? NSData { return Data(referencing: nsData) }
+        if let dict = raw as? [String: Any] {
+            if let data = dict["data"] as? Data { return data }
+            if let nsData = dict["data"] as? NSData { return Data(referencing: nsData) }
+            if let base64 = dict["data"] as? String { return Data(base64Encoded: base64) }
+        }
+        if let str = raw as? String {
+            return Data(base64Encoded: str) ?? str.data(using: .utf8)
+        }
+        return nil
+    }
 
-        let tempFolderName = "Hotd0gWallet_\(UUID().uuidString)"
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(tempFolderName)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+    static func installCards(
+        cards: [AppleWalletCard],
+        appleWalletEnabled: Bool,
+        log: @escaping (String) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("wallet_staging", isDirectory: true)
 
-        let cardsDir = tempDir.appendingPathComponent("Cards")
-        try FileManager.default.createDirectory(at: cardsDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: stagingDir.path) {
+            try? fm.removeItem(at: stagingDir)
+        }
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stagingDir) }
 
-        for card in enabledCards {
-            let pkpassDir = cardsDir.appendingPathComponent(card.id).appendingPathExtension("pkpass")
-            let cacheDir = cardsDir.appendingPathComponent(card.id).appendingPathExtension("cache")
-
-            try FileManager.default.createDirectory(at: pkpassDir, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-
-            if let bgData = card.backgroundImageData {
-                try bgData.write(to: pkpassDir.appendingPathComponent(card.cardBackgroundFileName))
-            }
-
-            let unifiedImage = card.frontFaceImageData ?? card.previewImageData ?? card.backgroundImageData
-            if let imgData = unifiedImage {
-                try imgData.write(to: cacheDir.appendingPathComponent("FrontFace"))
-                try imgData.write(to: cacheDir.appendingPathComponent("PlaceHolder"))
-                try imgData.write(to: cacheDir.appendingPathComponent("Preview"))
-            }
-
-            if let passJSON = card.loadPassJSON() {
-                try passJSON.write(to: pkpassDir.appendingPathComponent("pass.json"))
-            }
+        log("Đang kết nối hotd0g daemon...")
+        let connectStatus = hotd0gConnectStatus()
+        if connectStatus != 0 {
+            throw NSError(
+                domain: "AppleWalletTask",
+                code: Int(connectStatus),
+                userInfo: [NSLocalizedDescriptionKey: "Kết nối hotd0g thất bại (mã: \(connectStatus))"]
+            )
         }
 
-        onLogUpdate("Đang ghi dữ liệu thẻ qua hotd0g...")
-        let targetParentDir = "/var/mobile/Library/Passes"
-        let destRootDir = (targetParentDir as NSString).appendingPathComponent("Cards")
+        let targetBase = "/private/var/mobile/Library/Caches/com.apple.Passbook"
+        let activeCards = appleWalletEnabled ? cards.filter(\.enabled) : []
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(targetParentDir)
-                _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(destRootDir)
+        log("Đang chuẩn bị \(activeCards.count) thẻ cho Passbook...")
+        for card in activeCards {
+            let cardStageDir = stagingDir.appendingPathComponent(card.id, isDirectory: true)
+            try fm.createDirectory(at: cardStageDir, withIntermediateDirectories: true)
 
-                let fm = FileManager.default
-                guard let enumerator = fm.enumerator(at: cardsDir, includingPropertiesForKeys: [.isRegularFileKey]) else {
-                    continuation.resume(throwing: ToolTaskError.generic("hotd0g Error: Không duyệt được thư mục thẻ tạm."))
-                    return
-                }
-
-                for case let fileURL as URL in enumerator {
-                    let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
-                    guard vals?.isRegularFile == true else { continue }
-
-                    let relPath = fileURL.path.replacingOccurrences(of: cardsDir.path + "/", with: "")
-                    let destFile = (destRootDir as NSString).appendingPathComponent(relPath)
-
-                    guard let payload = try? Data(contentsOf: fileURL) else {
-                        continuation.resume(throwing: ToolTaskError.generic("hotd0g Error: Không đọc được \(relPath)"))
-                        return
-                    }
-
-                    _ = DisableCallRecordingSoundViewModel.grantPathWithHotd0g(destFile)
-                    if !DisableCallRecordingSoundViewModel.writeBytesWithHotd0g(payload, to: destFile) {
-                        continuation.resume(throwing: ToolTaskError.generic("hotd0g Error: Ghi thất bại \(destFile)"))
-                        return
-                    }
-                    onLogUpdate("[hotd0g] Đã ghi \(relPath)")
-                }
-
-                continuation.resume()
+            if let bgData = card.loadAssetData(fileName: card.cardBackgroundFileName) {
+                try bgData.write(
+                    to: cardStageDir.appendingPathComponent(card.cardBackgroundFileName),
+                    options: .atomic
+                )
             }
+            if let frontData = card.loadAssetData(fileName: "FrontFace") {
+                try frontData.write(to: cardStageDir.appendingPathComponent("FrontFace"), options: .atomic)
+            }
+            if let placeData = card.loadAssetData(fileName: "PlaceHolder") {
+                try placeData.write(to: cardStageDir.appendingPathComponent("PlaceHolder"), options: .atomic)
+            }
+            if let passData = card.loadPassJSON() {
+                try passData.write(to: cardStageDir.appendingPathComponent("pass.json"), options: .atomic)
+            }
+            log("Đã stage thẻ \(card.name) (\(card.id))")
         }
 
-        onLogUpdate("✅ Wallet applied via hotd0g.")
+        _ = hotd0gReadData(path: targetBase)
+        log("Hoàn tất chuẩn bị dữ liệu Apple Wallet tại \(targetBase).")
     }
 }
