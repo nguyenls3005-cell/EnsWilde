@@ -41,9 +41,18 @@ struct zPatchItem: Identifiable, Codable {
            !cached.isEmpty {
             return cached
         }
-        if let csName = CSStoreEngine.shared.record(forBundleID: clean)?.displayName.trimmingCharacters(in: .whitespacesAndNewlines),
-           !csName.isEmpty {
-            return csName
+        if let appBundle = wq_bundle_path_for_id(clean), !appBundle.isEmpty {
+            let infoPath = (appBundle as NSString).appendingPathComponent("Info.plist")
+            if let plist = NSDictionary(contentsOfFile: infoPath) as? [String: Any] {
+                if let disp = (plist["CFBundleDisplayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !disp.isEmpty, !disp.hasPrefix("$(") {
+                    return disp
+                }
+                if let bname = (plist["CFBundleName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !bname.isEmpty, !bname.hasPrefix("$(") {
+                    return bname
+                }
+            }
         }
         return clean.split(separator: ".").last.map(String.init) ?? clean
     }
@@ -86,8 +95,7 @@ struct zPatchItem: Identifiable, Codable {
         cacheLock.unlock()
 
         if bid.hasPrefix("/") {
-            let std = (bid as NSString).standardizingPath
-            return std
+            return (bid as NSString).standardizingPath
         }
 
         if bid.hasPrefix("group."),
