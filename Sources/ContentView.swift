@@ -125,7 +125,7 @@ struct ContentView: View {
         else if route == "ConfigTweaks" { ConfigView(toolStore: toolStore) }
         else if route == "AppleWallet" { AppleWalletView(walletStore: walletStore) }
         else if route == "PasscodeTheme" { PasscodeThemeView(themeStore: themeStore) }
-        else if route == "DisableCallRecordingSound" { DisableCallRecordingSoundView(toolStore: toolStore) }
+        else if route == "DisableCallRecordingSound" { DisableCallRecordingSoundView() }
         else if route == "zPatchCustom" {
             zPatchCustomView(onNavigateToApply: {
                 UserDefaults.standard.set(true, forKey: "ShowApplyTab")
